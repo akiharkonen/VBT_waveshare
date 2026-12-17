@@ -1,0 +1,3058 @@
+// BoardIO.h
+#pragma once
+#include <Arduino.h>
+#include <Wire.h>
+#include <esp_timer.h>
+#include "VbtEngine.h"
+
+// Waveshare ESP32-S3-Touch-AMOLED-2.06, ei C6- tai 2.16-versio.
+namespace board {
+constexpr int Sda=15, Scl=14, TouchReset=9, TouchInt=38, Boot=0;
+constexpr uint8_t TouchAddress=0x38;
+constexpr int Width=410, Height=502;
+constexpr int PanelCS=12, PanelClock=11, PanelReset=8;
+constexpr int Data0=4, Data1=5, Data2=6, Data3=7;
+constexpr bool SwapXY=false, ReverseX=false, ReverseY=false;
+struct Tap { int x,y; };
+inline bool readReg(uint8_t addr, uint8_t reg, uint8_t* out, size_t n) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false)!=0 || Wire.requestFrom(addr,n)!=n) return false;
+  for (size_t i=0;i<n;++i) out[i]=static_cast<uint8_t>(Wire.read());
+  return true;
+}
+inline bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission()==0;
+}
+// FT3168 on samalla I2C-väylällä kuin liikeanturi. Keskeytyksessä kirjataan
+// vain reuna. Kaikki Wire-kutsut suoritetaan anturitehtävässä.
+static volatile uint32_t touchIrqs=0;
+static void ARDUINO_ISR_ATTR onTouch() { touchIrqs=touchIrqs+1u; }
+
+class Touch {
+  bool down=false;
+  unsigned released=2;
+public:
+  void clear() { down=false;released=2; }
+  bool pressed() const { return down; }
+  bool sample(Tap &tap, bool &ok) {
+    // TD_STATUS, P1_XH, P1_XL, P1_YH, P1_YL.
+    uint8_t b[5];
+    ok=readReg(TouchAddress,0x02,b,sizeof b);
+    if (!ok) return false;
+    if (!(b[0]&15) || (b[1]>>6)==1) {
+      if (released<2) ++released;
+      if (released>=2) down=false;
+      return false;
+    }
+    released=0;
+    if (down || (b[0]&15)!=1) return false;
+    int x=((b[1]&15)<<8)|b[2], y=((b[3]&15)<<8)|b[4];
+    if (SwapXY) { const int tmp=x; x=y; y=tmp; }
+    if (ReverseX) x=Width-1-x;
+    if (ReverseY) y=Height-1-y;
+    if (x<0 || y<0 || x>=Width || y>=Height) return false;
+    tap={x,y};
+    down=true;
+    return true;
+  }
+};
+
+struct TouchReport {
+  unsigned edges=0,reads=0,errors=0,taps=0,resets=0,khz=400;
+  bool ready=false, fault=false;
+};
+
+// GPIO9:n nollaus ei pysäytä QMI8658:n näytteenottoa.
+// Lepotilassa FT3168 voi jättää lukupyynnöt kuittaamatta jaetulla väylällä.
+// Ks. FT3168-datalehti 2.2 ja 2.3. Odotetaan tällöin GPIO38:n herätystä.
+class TouchService {
+  enum class Phase { ResetLow, WaitReady, Probe, Listen, Retry };
+  Phase phase=Phase::ResetLow;
+  Touch decoder;
+  TouchReport info;
+  uint32_t since=0,lastRead=0,seen=0,lastEvent=0;
+  unsigned failed=0;
+  bool waiting=false;
+  void reset(uint32_t now) {
+    digitalWrite(TouchReset,LOW);
+    since=now; phase=Phase::ResetLow; failed=0;
+    waiting=false; decoder.clear();
+    info.ready=false; ++info.resets;
+  }
+  void retry(uint32_t now) {
+    // Yksi hidastettu yritys koko yhteisellä väylällä. Ei kellotaajuuden
+    // jatkuvaa vaihtamista mittausnäytteiden välillä.
+    if (info.khz>100 && Wire.setClock(100000)) {
+      info.khz=100;
+      reset(now);
+    } else {
+      info.ready=false;info.fault=true;
+      phase=Phase::Retry;since=now;
+    }
+  }
+public:
+  void begin() {
+    pinMode(TouchInt,INPUT_PULLUP);
+    pinMode(TouchReset,OUTPUT);
+    attachInterrupt(digitalPinToInterrupt(TouchInt),onTouch,FALLING);
+    reset(millis());
+  }
+  void restart() { reset(millis()); }
+  const TouchReport& report() const {return info;}
+  bool poll(Tap &tap) {
+    const uint32_t now=millis();
+    info.edges=touchIrqs;
+    switch (phase) {
+      case Phase::ResetLow:
+        if (now-since>=10u) {
+          digitalWrite(TouchReset,HIGH);
+          since=now; phase=Phase::WaitReady;
+        }
+        return false;
+      case Phase::WaitReady:
+        if (now-since<110u) return false;
+        phase=Phase::Probe; lastRead=now-20u;
+        break;
+      case Phase::Retry:
+        if (now-since>=5000u) reset(now);
+        return false;
+      case Phase::Probe: case Phase::Listen: break;
+    }
+    if (phase==Phase::Probe) {
+      if (now-lastRead<20u) return false;
+      lastRead=now;
+      uint8_t td=0;
+      if (!readReg(TouchAddress,0x02,&td,1)) {
+        ++info.errors;
+        if (++failed>=3) retry(now);
+        return false;
+      }
+      ++info.reads;
+      info.ready=true;info.fault=false;
+      failed=0;seen=info.edges;phase=Phase::Listen;
+      waiting=(td&15)!=0;
+      lastEvent=now;
+      return false;
+    }
+    const bool signaled=seen!=info.edges;
+    const bool low=digitalRead(TouchInt)==LOW;
+    if (signaled) { seen=info.edges; waiting=true;lastEvent=now; }
+    if (!waiting && !low && !decoder.pressed()) return false;
+    if (now-lastRead<8u) return false;
+    lastRead=now;
+    bool ok=false;
+    const bool pressed=decoder.sample(tap,ok);
+    if (!ok) {
+      ++info.errors;
+      // Epäonnistunut vapautuksen tarkistus lepotilassa ei ole pysyvä vika.
+      if (!waiting && !low) {decoder.clear();failed=0;return false;}
+      if (++failed>=5) retry(now);
+      return false;
+    }
+    ++info.reads;
+    failed=0;
+    if (pressed) ++info.taps;
+    // Nopea kosketus saattaa tulla ennen ensimmäistä kelvollista koordinaattia.
+    waiting=waiting && !decoder.pressed() && now-lastEvent<45u;
+    return pressed;
+  }
+};
+class Qmi8658 {
+  uint8_t addr=0;
+  uint32_t previous=0xFFFFFFFFu;
+  static float axis(const uint8_t* p) {
+    return static_cast<int16_t>(static_cast<uint16_t>(p[0])|(static_cast<uint16_t>(p[1])<<8));
+  }
+public:
+  uint8_t begin() {
+    addr=0;
+    for (uint8_t candidate=0x6a; candidate<=0x6b; ++candidate) {
+      uint8_t id=0;
+      if (!readReg(candidate,0x00,&id,1) || id!=0x05) continue;
+      // QMI8658C taulukko 24. Anturit pois asetusten ajaksi, automaattinen osoitteen kasvatus.
+      if (!writeReg(candidate,0x08,0x00) || !writeReg(candidate,0x02,0x40) ||
+          !writeReg(candidate,0x14,0x00) ||  // FIFO pois
+          !writeReg(candidate,0x03,0x16) ||  // ±4 g, 125 Hz
+          !writeReg(candidate,0x04,0x56) ||  // ±512 dps, 125 Hz
+          !writeReg(candidate,0x06,0x77) ||  // molemmat alipäästöt 14 % ODR:stä
+          !writeReg(candidate,0x08,0x03)) continue;
+      addr=candidate;
+      previous=0xFFFFFFFFu;
+      break;
+    }
+    return addr;
+  }
+  bool next(vbt::Vector &a,vbt::Vector &w) {
+    // Yksi peräkkäinen luku. Laskuri 0x30–32, lämpötila 0x33–34, kuusi akselia 0x35–40.
+    uint8_t b[17];
+    if (!addr || !readReg(addr,0x30,b,sizeof b)) return false;
+    const uint32_t stamp=b[0]|(uint32_t(b[1])<<8)|(uint32_t(b[2])<<16);
+    if (stamp==previous) return false;
+    previous=stamp;
+    a=vbt::Vector{axis(b+5),axis(b+7),axis(b+9)}*(vbt::G/8192.f);
+    w=vbt::Vector{axis(b+11),axis(b+13),axis(b+15)}*(0.01745329252f/64.f);
+    return true;
+  }
+};
+} // namespace board
+
+//Dashboard.h
+#pragma once
+namespace webui {
+// Kaikki selaimen tarvitsemat resurssit toimitetaan kellosta.
+static const char page[] = R"VBTHTML(<!doctype html>
+<html lang="fi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101413">
+<link rel="icon" href="data:,">
+<title>VBT 1.4 | Nostosarja</title>
+<style>
+:root{color-scheme:dark;--bg:#0e1212;--panel:#181e1e;--line:#303938;--ink:#f3f7f6;--muted:#a9b9b6;--green:#c0f966;--sky:#7edbd1;--amber:#ffc779}
+*{box-sizing:border-box}
+body{margin:0 auto;padding:24px 18px 42px;max-width:820px;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header,.row,.actions,.charthead,footer,.brand{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.brand{font-size:23px;font-weight:800;letter-spacing:-.7px;gap:9px}
+header{margin-bottom:26px}header span{font-size:13px;color:var(--muted)}
+#link::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--amber);margin-right:7px}
+#link.on::before{background:var(--green)}
+h1,h2,p{margin:0}h1{font-size:clamp(22px,4vw,31px);letter-spacing:-.8px;line-height:1.15}
+h2{font-size:17px;font-weight:650}p,.muted,small{color:var(--muted)}
+#hint{margin:6px 0 16px;font-size:14px;min-height:21px}
+.metrics{border:1px solid var(--line);background:var(--panel);border-radius:20px;overflow:hidden}
+.hero{padding:18px 22px 10px;display:grid;grid-template-columns:1fr 1.5fr;gap:10px}
+.hero strong{display:block;font-size:clamp(48px,10vw,76px);letter-spacing:-3px;line-height:1.18}
+.hero>div+div{border-left:1px solid var(--line);padding-left:22px}.hero>div+div strong{color:var(--green)}
+.metrics span{font-size:14px;color:var(--muted)}
+.trio{display:grid;grid-template-columns:repeat(3,1fr);padding:14px 22px 18px;gap:10px;border-top:1px solid var(--line)}
+.trio b{display:block;font-size:clamp(20px,4vw,26px);font-weight:650}
+.actions{margin:16px 0 26px;gap:10px}button{border:1px solid var(--line);background:var(--panel);border-radius:14px;min-height:49px;flex:1;font:inherit;font-weight:640;color:var(--ink);cursor:pointer;padding:7px 12px}
+button:disabled{opacity:.42;cursor:default}button:active:not(:disabled){filter:brightness(.85)}
+button:focus-visible{outline:2px solid var(--sky);outline-offset:3px}
+#toggle{color:#121813;background:var(--green);border-color:transparent;flex:1.2}
+#csv{flex:none;padding:6px 12px;min-height:40px;font-size:14px;color:var(--sky)}
+.charthead{margin-bottom:9px}.charthead small{font-size:13px}
+#chart{display:flex;gap:7px;overflow-x:auto;min-height:150px;align-items:end;padding:14px 0 6px}
+.bar{flex:1;min-width:42px;max-width:68px;text-align:center;font-size:12px;color:var(--muted)}
+.bar i{display:block;width:78%;margin:5px auto;border-radius:5px 5px 2px 2px;background:var(--sky)}
+.bar.best i{background:var(--green)}.bar.best{color:var(--green);font-weight:bold}
+#chart:empty{border:1px dashed var(--line);border-radius:14px;align-items:center;justify-content:center}
+#chart:empty::before{content:"Ensimmäinen toisto näkyy tässä";color:var(--muted);font-size:14px}
+.legend{font-size:13px;margin:6px 0 25px}.legend b{color:var(--green)}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:right}
+td,th{padding:10px 4px;white-space:nowrap}th{font-size:12px;font-weight:500;color:var(--muted)}
+td:first-child,th:first-child{text-align:left}td{border-top:1px solid var(--line)}
+td:nth-child(2){font-weight:680}tr.best td:first-child{color:var(--green)}
+footer{margin-top:24px;font-size:13px;color:var(--muted)}
+a{color:var(--sky)}
+#notice{color:var(--amber);margin-bottom:12px;font-size:14px}
+@media(max-width:450px){body{padding:18px 13px 32px}.hero,.trio{padding:14px}.hero>div+div{padding-left:15px}.metrics span{font-size:12px}.trio{gap:4px}button{font-size:15px;padding:8px}td,th{padding:9px 2px}th{font-size:11px}}
+</style>
+</head>
+<body>
+<header><div class="brand"><svg aria-hidden="true" width="31" height="27" viewBox="0 0 31 27"><path d="M4 23V16M15 23V10M26 23V4" stroke="#c0f966" stroke-width="7" stroke-linecap="round"/></svg> VBT</div><span id="link" role="status">Yhdistetään</span></header>
+<h1 id="state">Nostosarja</h1>
+<p id="hint">Odotetaan kellon tietoja.</p>
+<div id="notice" role="alert" hidden></div>
+<section class="metrics" aria-label="Sarjan tulokset">
+<div class="hero"><div><span>Toistoja</span><strong id="count">0</strong></div><div><span>Viimeisin · m/s</span><strong id="last">–</strong></div></div>
+<div class="trio"><div><span>Keskiarvo</span><b id="avg">–</b></div><div><span>Nopein</span><b id="fast">–</b></div><div><span>Hävikki</span><b id="loss">–</b></div></div>
+</section>
+<div class="actions"><button id="toggle" disabled>Aloita</button><button id="clear" disabled>Uusi sarja</button></div>
+<div class="charthead"><h2>Nostonopeus <small>m/s</small></h2><button id="csv" disabled>Lataa CSV</button></div>
+<div id="chart" aria-label="Nostovaiheen keskinopeudet toistoittain"></div>
+<p class="legend"><b>Vihreä</b> merkitsee nopeinta toistoa. Hävikki kertoo, kuinka paljon viimeisin toisto jäi nopeimmasta.</p>
+<p id="range" class="legend" hidden></p>
+<table id="series" hidden><thead><tr><th>Toisto</th><th>Keski m/s</th><th>Huippu m/s</th><th>Matka cm</th><th>Aika s</th></tr></thead><tbody id="rows"></tbody></table>
+<footer>Tallenna CSV ennen uutta sarjaa tai kellon sammuttamista. Mittaus perustuu liikeanturin arvioon.</footer>
+<p class="legend" style="margin-top:16px">VBT 1.4 · <a href="/diag" target="_blank" rel="noopener">Mittauksen ja yhteyden diagnostiikka</a></p>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const fmt=(n,d=2)=>n.toFixed(d).replace('.',',');
+const labels={
+ idle:['Valmis aloittamaan','Paina Aloita ja pidä anturi hetken paikallaan.'],
+ calibrating:['Kalibroidaan','Pidä anturi liikkumatta noin kaksi sekuntia.'],
+ running:['Mittaus käynnissä','Tee nostot. Tulokset päivittyvät jokaisen toiston jälkeen.'],
+ paused:['Mittaus tauolla','Jatka samalla kalibroinnilla tai tallenna tulokset.'],
+ full:['Sarja täynnä','100 toistoa tallessa. Lataa CSV ennen uutta sarjaa.'],
+ missing:['Anturia odotetaan','Kello yrittää muodostaa yhteyden QMI8658-anturiin.']
+};
+let data=null,online=false,busy=false,polling=false,epoch=0;
+const running=()=>data && ['running','calibrating'].includes(data.status);
+function controls(){
+ el('toggle').textContent=({calibrating:'Peru',running:'Tauko',paused:'Jatka'})[data?.status]||'Aloita';
+ el('toggle').disabled=busy||!online||!data||['missing','full'].includes(data.status);
+ el('clear').disabled=busy||!online||!data?.calibrated;
+ el('csv').disabled=!data?.reps.length;
+ el('link').textContent=online?'Kello yhdistetty':'Ei yhteyttä';
+ el('link').className=online?'on':'';
+}
+function render(next) {
+ online=true;
+ const unchanged=data && next.tag===data.tag;
+ data=next;
+ el('state').textContent=labels[data.status][0];
+ el('hint').textContent=labels[data.status][1];
+ controls();
+ if(unchanged)return;
+ const list=data.reps, n=list.length, last=list[n-1];
+ const mean=list.map(r=>r[0]), best=n?Math.max(...mean):0, fast=mean.indexOf(best);
+ el('count').textContent=n;
+ el('last').textContent=n?fmt(last[0]):'–';
+ el('avg').textContent=n?fmt(mean.reduce((a,b)=>a+b,0)/n):'–';
+ el('loss').textContent=best?fmt(100*(best-last[0])/best,0)+' %':'–';
+ el('fast').textContent=n?fmt(best):'–';
+ el('range').hidden=!n;
+ if(n){
+   const slow=Math.min(...mean);
+   el('range').textContent='Nopein #'+(fast+1)+' · Hitain #'+(mean.indexOf(slow)+1)+' ('+fmt(slow)+' m/s) · Ero nopeimmasta '+fmt(100*(best-slow)/best,0)+' %';
+ }
+ const chart=el('chart'), rows=el('rows');
+ chart.replaceChildren();rows.replaceChildren();el('series').hidden=!n;
+ list.forEach(([m,p,l,t],i)=>{
+   const bar=document.createElement('div'),stick=document.createElement('i');
+   bar.className=i===fast?'bar best':'bar';stick.style.height=Math.max(2,115*m/Math.max(.5,best))+'px';
+   bar.append(fmt(m),stick,String(i+1));chart.append(bar);
+   const tr=document.createElement('tr');if(i===fast)tr.className='best';
+   [i+1,fmt(m),fmt(p),fmt(l*100,1),fmt(t)].forEach(v=>{const td=document.createElement('td');td.textContent=v;tr.append(td)});
+   rows.prepend(tr);
+ });
+ chart.scrollLeft=chart.scrollWidth;
+}
+function disconnected(){
+ online=false;controls();
+ el('state').textContent='Yhteys katkesi';
+ el('hint').textContent='Näet viimeksi saadut tiedot. Yritetään uudelleen…';
+}
+async function request(path,opt={}){
+ const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),3500);
+ try {
+   const r=await fetch(path,{...opt,signal:controller.signal,cache:'no-store'});
+   if(!r.ok&&r.status!==409)throw Error('HTTP '+r.status);
+   return {ok:r.ok,value:await r.json()};
+ } finally {clearTimeout(timer)}
+}
+async function poll(){
+ if(busy||polling)return;
+ const id=epoch;polling=true;
+ try {const r=await request('/api/status'); if(id===epoch)render(r.value)}
+ catch(e){if(id===epoch)disconnected()}
+ finally{polling=false}
+}
+async function command(what) {
+ if(busy||!online||!data)return;
+ const tag=data.tag;
+ if(what==='clear'&&!confirm(data.reps.length?'Poistetaanko kaikki tämän sarjan toistot kellosta?':'Nollataanko kalibrointi?'))return;
+ ++epoch;busy=true;controls();el('notice').hidden=true;
+ try{
+  const r=await request('/api/'+what,{method:'POST',headers:{'X-VBT-State':tag}});
+  render(r.value);
+  if(!r.ok){el('notice').textContent='Sarja ehti muuttua. Tarkista tiedot ja yritä uudelleen.';el('notice').hidden=false}
+ }catch(e){disconnected()}finally{busy=false;controls()}
+}
+el('toggle').onclick=()=>command(running()?'pause':'start');
+el('clear').onclick=()=>command('clear');
+el('csv').onclick=()=>{
+ if(!data?.reps.length)return;
+ const lines=['Toisto;Keskinopeus_m_s;Huippunopeus_m_s;Nostomatka_cm;Nostoaika_s'];
+ data.reps.forEach(([m,p,l,t],i)=>lines.push([i+1,fmt(m,3),fmt(p,3),fmt(l*100,1),fmt(t,3)].join(';')));
+ const file=new Blob(['\uFEFF'+lines.join('\r\n')+'\r\n'],{type:'text/csv;charset=utf-8'});
+ const a=document.createElement('a');a.href=URL.createObjectURL(file);
+ a.download='VBT_'+new Date().toISOString().slice(0,19).replace(/:/g,'-')+'Z.csv';
+ document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+};
+poll();setInterval(poll,700);document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
+</script>
+</body></html>)VBTHTML";
+} // namespace webui
+
+// HttpPanel.h
+#pragma once
+#include <WiFi.h>
+#include <esp_http_server.h>
+#include <esp_random.h>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include "Session.h"
+#include "Dashboard.h"
+
+namespace panel {
+static httpd_handle_t server=nullptr;
+static const char ssid[]="VBT-Tracker";
+static char ip[16]={};
+static unsigned nonce=0;
+static bool failed=false;
+// Tilastot edellisestä Wi-Fi-käynnistyksestä. Tapahtumat tulevat eri tehtävistä.
+static std::atomic<unsigned> leases{0}, sockets{0}, pages{0}, lastError{0};
+inline void assigned(WiFiEvent_t) {
+  ++leases;
+  Serial.println("VBT DHCP: IP annettu");
+}
+inline esp_err_t accepted(httpd_handle_t,int) {
+  ++sockets;
+  return ESP_OK;
+}
+inline esp_err_t sendPage(httpd_req_t* req,const char* data,size_t n) {
+  const esp_err_t rc=httpd_resp_send(req,data,n);
+  if (rc==ESP_OK) ++pages;
+  lastError.store(rc==ESP_OK?0u:1u);
+  Serial.printf("VBT HTTP GET %s, %u B, tulos %d\n",req->uri,static_cast<unsigned>(n),int(rc));
+  return rc;
+}
+inline esp_err_t headerLimit(httpd_req_t* req,httpd_err_code_t err) {
+  lastError.store(431);
+  Serial.println("VBT HTTP 431: liian pitkat otsakkeet");
+  httpd_resp_send_err(req,err,"HTTP 431. Kokeile yksityista valilehtea.");
+  return ESP_FAIL; // Sulje yhteys, koska pyyntö jäi kesken.
+}
+// ESP-IDF 5.5 sallii otsakerajan kasvattamisen. Vanha versio käyttää omaa rajaansa.
+template<typename Config>
+inline auto allowHeaders(Config &cfg,int) -> decltype((void)cfg.max_req_hdr_len) {
+  if (cfg.max_req_hdr_len<4096) cfg.max_req_hdr_len=4096;
+}
+template<typename Config> inline void allowHeaders(Config &,long) {}
+inline void describeNetwork(char* out,size_t len) {
+  snprintf(out,len,"Wi-Fi-laitteita %u\nDHCP IP %u\nTCP 80 %u\nHTTP sivut %u\nHTTP virhe %u\n",
+           static_cast<unsigned>(WiFi.softAPgetStationNum()),leases.load(),sockets.load(),
+           pages.load(),lastError.load());
+}
+
+inline esp_err_t home(httpd_req_t* req) {
+  httpd_resp_set_type(req,"text/html; charset=utf-8");
+  httpd_resp_set_hdr(req,"Cache-Control","no-store");
+  httpd_resp_set_hdr(req,"X-Frame-Options","DENY");
+  return sendPage(req,webui::page,sizeof(webui::page)-1);
+}
+// Luettava myös Safarilla ilman JavaScriptiä. Sisältää sarjakohtaiset vianrajaustiedot.
+inline esp_err_t diagnostics(httpd_req_t* req) {
+  char body[640];
+  session::describe(body,sizeof(body));
+  char network[160],reply[960];
+  describeNetwork(network,sizeof(network));
+  snprintf(reply,sizeof(reply),
+           "VBT 1.4  HTTP OK\nSSID %s (avoin)\nIP %s\n%s%s",ssid,ip,network,body);
+  httpd_resp_set_type(req,"text/plain; charset=utf-8");
+  httpd_resp_set_hdr(req,"Cache-Control","no-store");
+  return sendPage(req,reply,strlen(reply));
+}
+inline void makeTag(char* buf,size_t size,unsigned revision) {
+  snprintf(buf,size,"%08x-%u",nonce,revision);
+}
+// Yksi HTTP-palvelintehtävä. Puskuri on erillään tehtävän pinosta.
+inline esp_err_t statusResponse(httpd_req_t* req, bool conflict) {
+  vbt::Snapshot s;
+  session::read(s);
+  static char body[5600];
+  char tag[32]; makeTag(tag,sizeof(tag),s.revision);
+  int pos=snprintf(body,sizeof(body),"{\"tag\":\"%s\",\"status\":\"%s\",\"calibrated\":%s,\"reps\":[",
+                   tag,vbt::stateName(s.state),s.calibrated?"true":"false");
+  for (unsigned i=0;i<s.count;++i) {
+    const auto &r=s.reps[i];
+    int written=snprintf(body+pos,sizeof(body)-pos,"%s[%.4f,%.4f,%.4f,%.4f]",i?",":"",r.mean,r.peak,r.travel,r.duration);
+    if (written<0 || static_cast<size_t>(pos+written+3)>=sizeof(body))
+      return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"JSON");
+    pos+=written;
+  }
+  body[pos++]=']'; body[pos++]='}';
+  if (conflict) httpd_resp_set_status(req,"409 Conflict");
+  httpd_resp_set_type(req,"application/json");
+  httpd_resp_set_hdr(req,"Cache-Control","no-store");
+  return httpd_resp_send(req,body,pos);
+}
+inline esp_err_t status(httpd_req_t* req) { return statusResponse(req,false); }
+inline esp_err_t control(httpd_req_t* req) {
+  char supplied[32]{}, expected[32]{};
+  const unsigned rev=session::revision();
+  makeTag(expected,sizeof(expected),rev);
+  if (req->content_len!=0 ||
+      httpd_req_get_hdr_value_str(req,"X-VBT-State",supplied,sizeof(supplied))!=ESP_OK ||
+      strcmp(supplied,expected)!=0) return statusResponse(req,true);
+  vbt::Action action;
+  if (!strcmp(req->uri,"/api/start")) action=vbt::Action::Start;
+  else if (!strcmp(req->uri,"/api/pause")) action=vbt::Action::Pause;
+  else if (!strcmp(req->uri,"/api/clear")) action=vbt::Action::Clear;
+  else return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Komento");
+  return statusResponse(req,!session::command(action,rev));
+}
+inline bool route(const char* path,httpd_method_t method,esp_err_t (*fn)(httpd_req_t*)) {
+  httpd_uri_t u{};
+  u.uri=path; u.method=method; u.handler=fn;
+  return httpd_register_uri_handler(server,&u)==ESP_OK;
+}
+inline void stop() {
+  if (server) { httpd_stop(server); server=nullptr; }
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  failed=false;
+}
+inline bool start() {
+  if (server) return true;
+  static bool watching=false;
+  if (!watching) {
+    WiFi.onEvent(assigned,ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED);
+    watching=true;
+  }
+  leases.store(0); sockets.store(0); pages.store(0); lastError.store(0);
+  bool ok=WiFi.mode(WIFI_AP);
+  if (ok) {
+    nonce=esp_random();
+    const IPAddress local(192,168,4,1);
+    // Avoin, näkyvä tukiasema. Ei reititystä internetiin.
+    ok=WiFi.softAP(ssid,nullptr,1,0,4);
+    // Oletusosoite on jo oikea tavallisessa kokoonpanossa. Jätä DHCP silloin rauhaan.
+    if (ok && !(WiFi.softAPIP()==local))
+      ok=WiFi.softAPConfig(local,local,IPAddress(255,255,255,0)) && WiFi.softAPIP()==local;
+  }
+  if (ok) {
+    snprintf(ip,sizeof(ip),"%s",WiFi.softAPIP().toString().c_str());
+    httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
+    cfg.server_port=80;
+    cfg.open_fn=accepted;
+    allowHeaders(cfg,0);
+    cfg.max_uri_handlers=8;
+    cfg.stack_size=9216;
+    cfg.lru_purge_enable=true;
+    cfg.recv_wait_timeout=3;
+    cfg.send_wait_timeout=3;
+    ok=httpd_start(&server,&cfg)==ESP_OK;
+  }
+  if (ok) {
+    if (httpd_register_err_handler(server,HTTPD_431_REQ_HDR_FIELDS_TOO_LARGE,headerLimit)!=ESP_OK)
+      Serial.println("VBT: HTTP 431 -seuranta ei kaynnistynyt");
+  }
+  if (ok) ok=route("/",HTTP_GET,home) && route("/index.html",HTTP_GET,home) &&
+             route("/diag",HTTP_GET,diagnostics) && route("/api/status",HTTP_GET,status) &&
+             route("/api/start",HTTP_POST,control) && route("/api/pause",HTTP_POST,control) &&
+             route("/api/clear",HTTP_POST,control);
+  if (!ok) {
+    stop(); failed=true;
+    Serial.println("Wi-Fi tai HTTP-palvelin ei kaynnistynyt. Yrita uudelleen Wi-Fi-sivulta.");
+  } else {
+    failed=false;
+    Serial.printf("VBT 1.4 | Avoin verkko %s  http://%s/  | Sarjakomennot wifi, diag ja touch\n",ssid,ip);
+  }
+  return ok;
+}
+} // namespace panel
+
+// Session.h
+#pragma once
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#include <atomic>
+#include "BoardIO.h"
+
+namespace session {
+static vbt::Engine engine;
+static SemaphoreHandle_t mutex=nullptr;
+static QueueHandle_t taps=nullptr;
+static std::atomic<bool> touchAvailable{true},requestTouchReset{false};
+static std::atomic<unsigned> imuHz{0};
+static board::TouchReport latest;
+static bool busReady=false;
+
+// Lukko kattaa vain tilatiedot. Verkkoliikenne, I2C ja näytön piirto tapahtuvat lukon ulkopuolella.
+struct Guard {
+  Guard() { xSemaphoreTake(mutex,portMAX_DELAY); }
+  ~Guard() { xSemaphoreGive(mutex); }
+  Guard(const Guard&)=delete;
+  Guard& operator=(const Guard&)=delete;
+};
+inline void read(vbt::Snapshot &out) { Guard g; out=engine.snapshot(); }
+inline unsigned revision() { Guard g; return engine.snapshot().revision; }
+inline bool command(vbt::Action action,unsigned rev) { Guard g; return engine.command(action,rev); }
+inline void describe(char* buf,size_t size) {
+  board::TouchReport data;
+  vbt::Detection d;
+  bool bus;
+  unsigned count;
+  { Guard g;data=latest;bus=busReady;d=engine.diagnostics();count=engine.snapshot().count; }
+  snprintf(buf,size,
+    "I2C SDA15 SCL14 %u kHz  %s\nQMI8658 %u Hz\nFT3168 0x38  %s\n"
+    "GPIO38 IRQ %u\nFT reads %u\nFT errors %u\nFT taps %u\nFT resets %u\n"
+    "\nSarja\nToistot %u\nNäytekatkot %u\nVirhenäytteet %u\nYlärajan ylitykset %u\n"
+    "Alle 10 cm %u\nAlle 0,15 s %u\nHuippu alle 0,10 m/s %u\n",
+    data.khz,bus?"OK":"ei valmis",imuHz.load(),
+    data.ready?"OK":data.fault?"ei vastausta":"alustetaan",
+    data.edges,data.reads,data.errors,data.taps,data.resets,
+    count,d.gaps,d.invalid,d.limits,d.shortTravel,d.shortTime,d.slow);
+  if (d.lastRejected.duration>0 && size) {
+    const size_t n=strlen(buf);
+    snprintf(buf+n,size-n,"Viimeisin alitus %.1f cm, %.3f s, huippu %.3f m/s\n",
+             100*d.lastRejected.travel,d.lastRejected.duration,d.lastRejected.peak);
+  }
+}
+inline void sensorTask(void*) {
+  // Kaikki I2C-tapahtumat kulkevat saman tehtävän kautta.
+  board::Qmi8658 imu;
+  board::TouchService touch;
+  bool bus=false,found=false;
+  unsigned frames=0;
+  uint32_t lastTry=millis()-2500u,lastDiag=millis()-500u,lastData=0,lastLog=millis();
+  for (;;) {
+    uint32_t now=millis();
+    if (!found && now-lastTry>=2000u) {
+      lastTry=now;
+      if (!bus) {
+        bus=Wire.begin(board::Sda,board::Scl,400000);
+        if (bus) {
+          Wire.setTimeOut(15);
+          touch.begin();
+          { Guard g;busReady=true; }
+        } else Serial.println("I2C ei kaynnistynyt");
+      }
+      if (bus) {
+        uint8_t address=imu.begin();
+        found=address!=0;
+        if (found) {
+          Serial.printf("QMI8658 0x%02X OK, 125 Hz\n",address);
+          lastData=millis();
+        } else Serial.println("QMI8658 ei vastaa osoitteessa 0x6A tai 0x6B");
+      }
+    }
+    now=millis();
+    if (bus) {
+      if (requestTouchReset.exchange(false)) touch.restart();
+      board::Tap point{};
+      if (touch.poll(point)) xQueueSend(taps,&point,0);
+      const auto &r=touch.report();
+      touchAvailable.store(!r.fault);
+      if (now-lastDiag>=200u) {
+        lastDiag=now; Guard g; latest=r;
+      }
+    } else touchAvailable.store(false);
+    if (found) {
+      vbt::Vector a{}, w{};
+      if (imu.next(a,w)) {
+        const int64_t stamp=esp_timer_get_time();
+        lastData=millis(); ++frames;
+        Guard g;
+        engine.sample(a,w,stamp);
+      } else if (millis()-lastData>600u) {
+        found=false;
+        { Guard g; engine.setSensor(false); }
+        Serial.println("QMI8658 naytteet keskeytyivat, yritetaan uudelleen");
+      }
+    }
+    if (now-lastLog>=5000u) {
+      const unsigned hz=frames*1000u/(now-lastLog);
+      lastLog=now; frames=0; imuHz.store(hz);
+      const char* state; unsigned reps;
+      { Guard g; state=vbt::stateName(engine.snapshot().state); reps=engine.snapshot().count; }
+      const auto &r=touch.report();
+      Serial.printf("VBT %s, toistot %u, IMU %u Hz, FT3168 %s, IRQ %u, taps %u, err %u, %u kHz\n",
+                    state,reps,hz,r.ready?"OK":r.fault?"virhe":"alustus",r.edges,r.taps,r.errors,r.khz);
+    }
+    vTaskDelay(pdMS_TO_TICKS(2) ? pdMS_TO_TICKS(2) : 1);
+  }
+}
+inline bool begin() {
+  mutex=xSemaphoreCreateMutex();
+  taps=xQueueCreate(5,sizeof(board::Tap));
+  return mutex && taps && xTaskCreatePinnedToCore(sensorTask,"VBT-IMU",5120,nullptr,3,nullptr,1)==pdPASS;
+}
+} // namespace session
+
+// VBT_Waveshare_S3.inu
+// VBT / Waveshare ESP32-S3-Touch-AMOLED-2.06
+// Avaa tämä tiedosto omassa VBT_Waveshare_S3-kansiossaan Arduino IDE:ssä.
+// Lue ensin LUE_MINUT.txt. Kortiksi ESP32S3 Dev Module, USB CDC On Boot = Enabled.
+#include <Arduino.h>
+#include <sdkconfig.h>
+#if !defined(CONFIG_IDF_TARGET_ESP32S3)
+# if defined(ARDUINO_BOARD)
+#  pragma message("VBT: ARDUINO_BOARD = " ARDUINO_BOARD)
+# endif
+# error "VBT tarvitsee ESP32-S3:n. Valitse Tools > Board > esp32 > ESP32S3 Dev Module."
+#endif
+#include <Wire.h>
+#include <WiFi.h>
+#include <Arduino_GFX_Library.h>
+#include "VbtWatch.h"
+
+void setup() {
+  device::begin();
+}
+void loop() {
+  device::update();
+}
+
+
+// VbtEngine.h
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstddef>
+
+// VBT 1.4. Kuusiakselinen mittaus. Yhteensopiva myös kelloversioiden 1.2 ja 1.3 kanssa.
+// Syötteet m/s², rad/s ja monotoninen aika mikrosekunteina.
+namespace vbt {
+constexpr unsigned Capacity = 100;
+constexpr float G = 9.80665f;
+struct Vector {
+  float x, y, z;
+  Vector operator+(Vector b) const { return {x+b.x, y+b.y, z+b.z}; }
+  Vector operator-(Vector b) const { return {x-b.x, y-b.y, z-b.z}; }
+  Vector operator*(float f) const { return {x*f, y*f, z*f}; }
+  float dot(Vector b) const { return x*b.x+y*b.y+z*b.z; }
+  float length() const { return sqrtf(dot(*this)); }
+  Vector cross(Vector b) const { return {y*b.z-z*b.y, z*b.x-x*b.z, x*b.y-y*b.x}; }
+};
+struct Rep { float mean, peak, travel, duration; };
+enum class State { Missing, Idle, Calibrating, Running, Paused, Full };
+enum class Action { Start, Pause, Clear };
+struct Snapshot {
+  State state = State::Missing;
+  unsigned revision = 1, count = 0;
+  bool calibrated = false;  // Sarjakohtainen, myös ennen ensimmäistä toistoa.
+  Rep reps[Capacity]{};
+  bool active() const { return state==State::Running || state==State::Calibrating; }
+  bool canStart() const { return state==State::Idle || state==State::Paused; }
+};
+inline const char* stateName(State s) {
+  switch (s) {
+    case State::Idle: return "idle";
+    case State::Calibrating: return "calibrating";
+    case State::Running: return "running";
+    case State::Paused: return "paused";
+    case State::Full: return "full";
+    default: return "missing";
+  }
+}
+struct Stats {
+  float last = 0, peak = 0, best = 0, average = 0, loss = 0;
+  unsigned fastest = 0;
+  explicit Stats(const Snapshot &s) {
+    if (!s.count) return;
+    last = s.reps[s.count-1].mean;
+    peak = s.reps[s.count-1].peak;
+    for (unsigned i=0; i<s.count; ++i) {
+      average += s.reps[i].mean;
+      if (s.reps[i].mean > best) { best = s.reps[i].mean; fastest = i; }
+    }
+    average /= s.count;
+    loss = best > 0 ? 100.0f*(best-last)/best : 0;
+  }
+};
+struct Detection {
+  unsigned gaps=0, invalid=0, limits=0, shortTravel=0, shortTime=0, slow=0;
+  Rep lastRejected{};
+};
+class Engine {
+  struct Calibration {
+    int64_t start = 0;
+    unsigned count = 0;
+    Vector sumA{}, sumW{};
+    float sumA2 = 0, sumW2 = 0;
+  } cal;
+  // Vain keskeneräisen liikkeen tiedot. Puskuri on osa yhtä staattista Engine-oliota.
+  // Aika ms, pystyvauhti mm/s. 125 Hz:n näytteillä tilaa noin 12 sekunnille.
+  struct Point { uint16_t ms; int16_t mmps; };
+  static constexpr unsigned Slots = 1536;
+  Point path[Slots]{};
+  struct Motion {
+    unsigned used=0;
+    float speed=0, smoothed=0, prevAccel=0, quiet=0, time=0, net=0, down=0;
+    float valley=0, peak=0, rebound=0;
+    bool lifting=false;
+  } motion;
+  Detection detection;
+  Snapshot result;
+  Vector up{0,0,1}, bias{};
+  float gravity = G;
+  int64_t lastUs = 0;
+
+  void discardMotion() {
+    // Näytekatko tai epäuskottava nosto ei muuta sarjan kalibrointia.
+    motion = {};
+    lastUs = 0;
+  }
+  void change(State next) {
+    result.state = next;
+    ++result.revision;
+    discardMotion();
+    cal = {};
+  }
+  void calibrate(Vector a, Vector w, int64_t us) {
+    if (!cal.count) cal.start = us;
+    cal.sumA = cal.sumA + a;
+    cal.sumW = cal.sumW + w;
+    cal.sumA2 += a.dot(a);
+    cal.sumW2 += w.dot(w);
+    ++cal.count;
+    if (us - cal.start < 1200000) return;
+    const float f = 1.0f/cal.count;
+    const Vector av = cal.sumA*f, bv = cal.sumW*f;
+    const float g = av.length();
+    const float ar = sqrtf(fmaxf(0, cal.sumA2*f-av.dot(av)));
+    const float wr = sqrtf(fmaxf(0, cal.sumW2*f-bv.dot(bv)));
+    if (cal.count >= 80 && g > 8.5f && g < 11.0f && bv.length() < 0.18f &&
+        ar < 0.35f && wr < 0.10f) {
+      gravity = g;
+      up = av*(1/g);
+      bias = bv;
+      result.calibrated = true;
+      change(State::Running);
+    } else {
+      cal = {}; // Uusi ikkuna, jos käsi liikkui.
+    }
+  }
+  // Arvioi nousu vasta, kun suunta on vaihtunut tai liike on pysähtynyt.
+  // Jakson alussa ja lopussa nopeus on noin nolla. Jaa jäännösvirhe
+  // ajalle lineaarisesti. Kalibroinnin gravity, bias ja up eivät muutu tässä.
+  void finish(unsigned n,float residual) {
+    if (n<2 || !path[n-1].ms) return;
+    const float slope = residual/path[n-1].ms;
+    float previous=0, height=0, low=0, start=0, peak=0, maxRise=0, end=0;
+    float last=0, movingFrom=-1, movingUntil=0;
+    for (unsigned i=0;i<n;++i) {
+      const auto &p=path[i];
+      const float t=p.ms*.001f;
+      const float v=p.mmps*.001f-slope*p.ms;
+      height+=0.5f*(previous+v)*(t-last);
+      if (height<low) {
+        low=height; start=t; peak=0; maxRise=0; movingFrom=-1; movingUntil=0;
+      }
+      if (v>.025f && movingFrom<0) movingFrom=last;
+      if (previous>.025f) movingUntil=t;
+      peak=fmaxf(peak,v);
+      if (height-low>maxRise) { maxRise=height-low; end=t; }
+      previous=v;
+      last=t;
+    }
+    // Rajaa mahdollinen paikallaanolo nopean nousun molemmista päistä.
+    if (peak>.65f && movingUntil>movingFrom && movingFrom>=0) {
+      if (movingFrom-start>.090f) start=movingFrom;
+      if (end-movingUntil>.090f) end=movingUntil;
+    }
+    const float duration=end-start;
+    if (maxRise<.018f || duration<=0) return; // Lepokohina ja pelkkä lasku
+    Rep r={maxRise/duration,peak,maxRise,duration};
+    if (duration>8.f || maxRise>1.5f || peak>4.f) { ++detection.limits;return; }
+    if (duration<.15f || maxRise<.10f || peak<.10f) {
+      if (maxRise<.10f) ++detection.shortTravel;
+      else if (duration<.15f) ++detection.shortTime;
+      else ++detection.slow;
+      detection.lastRejected=r;
+      return;
+    }
+    if (result.count<Capacity) {
+      result.reps[result.count++]=r;
+      ++result.revision;
+      if (result.count==Capacity) change(State::Full);
+    }
+  }
+  void integrate(float acc, float intensity, float angular, float dt) {
+    auto &m=motion;
+    const float prev=m.speed;
+    // Lepoa arvioidaan myös kiihtyvyyden pituudesta, jotta pieni asentovirhe
+    // ei estä pysähdyksen tunnistamista ranteen kierron jälkeen.
+    m.smoothed+=dt/(.026f+dt)*(intensity-m.smoothed);
+    const bool calm=fabsf(acc)<.48f && fabsf(m.smoothed)<.14f && fabsf(intensity)<.33f && angular<.32f;
+    if (!m.used && calm && fabsf(acc)<.13f && fabsf(prev)<.015f) { m={};return; }
+    m.speed+=.5f*(m.prevAccel+acc)*dt;
+    m.prevAccel=acc;
+    m.time+=dt;
+    if (!std::isfinite(m.speed) || fabsf(m.speed)>4.f || m.used>=Slots || m.time>12.f) {
+      ++detection.limits;discardMotion();return;
+    }
+    m.net+=.5f*(prev+m.speed)*dt;
+    m.down+=.5f*(fmaxf(0,-prev)+fmaxf(0,-m.speed))*dt;
+    if (m.down<.012f && (m.time>8.f || m.net>1.50f)) { ++detection.limits;discardMotion();return; }
+    if (m.speed<m.valley) {
+      m.valley=m.speed;
+      if (!m.lifting) m.peak=m.speed;
+    }
+    m.peak=fmaxf(m.peak,m.speed);
+    m.rebound=fmaxf(m.rebound,m.speed-m.valley);
+    if (m.speed>.035f) m.lifting=true;
+    path[m.used++]={static_cast<uint16_t>(m.time*1000.f+.5f),
+                    static_cast<int16_t>(lroundf(m.speed*1000.f))};
+    const float brake=m.peak-m.speed;
+    // Lähes tasainen kiihtyvyys voi tarkoittaa myös tasaista liikenopeutta.
+    // Edellytä jarrutusta, suunnanvaihtoa tai aivan pientä liikettä.
+    const bool slowed=brake>.045f && m.speed<.60f*m.peak+.012f;
+    const bool bottom=m.valley<-.06f && m.speed<.085f && m.rebound>.045f;
+    const bool small=m.peak<.085f && m.valley>-.085f;
+    m.quiet=(calm && (slowed || bottom || small)) ? m.quiet+dt : 0;
+    if (m.quiet>=.14f) {
+      // Käsi pysähtyi. Nopeusvirhe ei saa estää lepokohdan löytymistä.
+      unsigned n=m.used;
+      while (n>1 && path[n-1].ms*.001f>m.time-m.quiet-.016f) --n;
+      finish(n,path[n-1].mmps*.001f);
+      m={};
+      return;
+    }
+    // Peräkkäisissä toistoissa ei aina ole pysähdystä ylhäällä. Jos liikettä
+    // edelsi lasku, arvioi ajautumaa olettaen paluu lähelle lähtökorkeutta.
+    const bool cycle=m.valley<-.05f && m.down>.012f && m.rebound>.065f;
+    const float bound=.15f*m.time+.02f;
+    // Vakiovirhe b kiihtyvyydessä tuottaa poikkeamat b*t²/2 ja b*t.
+    const float drift=cycle?fminf(bound,fmaxf(-bound,2.f*m.net/m.time)):0.f;
+    if (brake>.045f && (m.peak>.065f || cycle) && m.speed<=drift && acc<-.10f) {
+      const float next=m.speed-drift;
+      finish(m.used,drift);
+      m={};
+      // Viimeinen näyte voi jo kuulua seuraavan toiston laskuvaiheeseen.
+      m.speed=fmaxf(next,-fabsf(acc*dt));
+      m.prevAccel=acc;
+    }
+  }
+public:
+  const Detection& diagnostics() const { return detection; }
+  const Snapshot& snapshot() const { return result; }
+  void setSensor(bool ok) {
+    if (!ok && result.state!=State::Missing) {
+      if (result.state==State::Running) ++detection.gaps;
+      change(State::Missing);
+    }
+    if (ok && result.state==State::Missing)
+      change(result.count==Capacity ? State::Full : (result.calibrated ? State::Paused : State::Idle));
+  }
+  // Käyttöliittymän vanha komento ei saa tyhjentää juuri valmistunutta uutta toistoa.
+  bool command(Action a, unsigned expected) {
+    if (expected!=result.revision) return false;
+    if (a==Action::Clear) {
+      result.count = 0;
+      detection = {};
+      result.calibrated = false;
+      up = {0,0,1};
+      bias = {};
+      gravity = G;
+      change(result.state==State::Missing ? State::Missing : State::Idle);
+    } else if (a==Action::Start && result.canStart()) {
+      // Vain uuden sarjan Aloita voi siirtyä kalibrointiin.
+      change(result.calibrated ? State::Running : State::Calibrating);
+    } else if (a==Action::Pause && result.active()) {
+      change(result.calibrated ? State::Paused : State::Idle);
+    } else return false;
+    return true;
+  }
+  void sample(Vector a, Vector w, int64_t us) {
+    if (result.state==State::Missing) setSensor(true);
+    if (!result.active() && result.state!=State::Paused) return;
+    if (!std::isfinite(a.dot(a)) || !std::isfinite(w.dot(w))) {
+      if (result.state==State::Running) ++detection.invalid;
+      discardMotion();
+      cal = {};
+      return;
+    }
+    if (lastUs && (us<=lastUs || us-lastUs>50000)) {
+      if (result.state==State::Running) ++detection.gaps;
+      discardMotion();
+      // Keskeneräiseen alkukalibrointiin tarvitaan yhtenäinen näyteikkuna.
+      if (result.state==State::Calibrating) cal = {};
+    }
+    const int64_t prev = lastUs;
+    lastUs = us;
+    if (result.state==State::Calibrating) { calibrate(a,w,us); return; }
+    if (!prev) return;
+    const float dt = (us-prev)*1.e-6f;
+    const Vector omega = w-bias;
+    // Maailman pystysuunta anturin koordinaateissa. Kiertoa päivitetään gyrolla.
+    const Vector predicted = up + up.cross(omega)*dt;
+    const float magnitude=predicted.length();
+    if (!std::isfinite(magnitude) || magnitude<0.0001f) {
+      if (result.state==State::Running) ++detection.invalid;
+      discardMotion(); return;
+    }
+    up = predicted*(1/magnitude);
+    const float length=a.length();
+    const float intensity=length-gravity;
+    const float angular = omega.length();
+    if (!motion.lifting && fabsf(intensity)<0.24f && angular < 0.12f && fabsf(motion.speed)<0.06f) {
+      const Vector corrected = up + (a*(1/length)-up)*(dt*0.5f);
+      up = corrected*(1/corrected.length());
+    }
+    // Seurataan kellon asentoa myös tauolla. Kalibrointiarvot pysyvät samoina.
+    if (result.state==State::Running) integrate(a.dot(up)-gravity,intensity,angular,dt);
+  }
+};
+} // namespace vbt
+
+// VbtWatch.h
+#pragma once
+#include <Arduino_GFX_Library.h>
+#include <type_traits>
+#include "HttpPanel.h"
+#include "WatchUI.h"
+
+
+namespace device {
+static_assert(watch::W==board::Width && watch::H==board::Height,"LCD dimensions");
+static Arduino_ESP32QSPI bus(board::PanelCS,board::PanelClock,board::Data0,board::Data1,board::Data2,board::Data3);
+// Arduino_GFX:n joissakin versioissa on erillinen IPS-argumentti.
+template<typename Driver>
+Driver* displayDriver() {
+  if constexpr (std::is_constructible<Driver,Arduino_DataBus*,int,int,bool,int,int,int,int,int,int>::value)
+    return new Driver(&bus,board::PanelReset,0,false,410,502,22,0,0,0);
+  else
+    return new Driver(&bus,board::PanelReset,0,410,502,22,0,0,0);
+}
+static Arduino_CO5300* lcd=nullptr;
+static watch::Screen screen;
+static vbt::Snapshot snapshot;
+static bool network=false,details=false,dirtypixels=true,dimmed=false,usable=false;
+static bool lastTouch=false;
+static unsigned clients=0,leaseCount=0,tcpCount=0,pageCount=0,httpError=0;
+static uint32_t lastClients=0;
+static uint32_t lastInput=0,confirmSince=0,lastPaint=0;
+static unsigned confirmRevision=0;
+static bool confirming=false;
+inline void wake() {
+  lastInput=millis();
+  if (dimmed && lcd) lcd->setBrightness(150);
+  dimmed=false;
+}
+inline void switchPage() {
+  confirming=false;
+  if (details) details=false; else network=!network;
+  dirtypixels=true;
+  wake();
+}
+inline void tap(int x,int y) {
+  const bool asleep=dimmed;
+  wake();
+  if (asleep) return;
+  using watch::Hit;
+  if (details) {
+    if (x>=20 && x<=390 && y>=395 && y<=480) switchPage();
+    return;
+  }
+  const auto k=watch::hit(x,y,network);
+  if (k==Hit::Details && snapshot.count) {
+    details=true;confirming=false;dirtypixels=true;
+    return;
+  }
+  if (k==Hit::None) return;
+  dirtypixels=true;
+  if (k==Hit::Wifi || (network && k==Hit::Primary)) { switchPage();return; }
+  if (network && k==Hit::Secondary) {
+    if (panel::server) panel::stop(); else panel::start();
+    return;
+  }
+  if (confirming) {
+    if (k==Hit::Secondary && millis()-confirmSince<5000u)
+      session::command(vbt::Action::Clear,confirmRevision);
+    confirming=false;
+  } else if (k==Hit::Primary) {
+    session::command(snapshot.active()?vbt::Action::Pause:vbt::Action::Start,snapshot.revision);
+  } else if (k==Hit::Secondary && snapshot.calibrated) {
+    confirmRevision=snapshot.revision;
+    confirmSince=millis();
+    confirming=true;
+  }
+}
+inline void handleBoot() {
+  static bool raw=false,stable=false;
+  static uint32_t changed=0,pressedAt=0;
+  static bool handled=false;
+  bool now=digitalRead(board::Boot)==LOW;
+  if (now!=raw) {raw=now;changed=millis();}
+  if (now!=stable && millis()-changed>35u) {
+    stable=now;
+    if (stable) { pressedAt=millis();handled=false;wake(); }
+    else if (!handled) switchPage();
+  }
+  if (stable && !handled && network && millis()-pressedAt>=2000u) {
+    handled=true;
+    if (panel::server) panel::stop(); else panel::start();
+    dirtypixels=true;
+    wake();
+  }
+}
+inline void serialInput() {
+  static char cmd[16];
+  static unsigned pos=0;
+  while (Serial.available()>0) {
+    int c=Serial.read();
+    if (c=='\r' || c=='\n') {
+      cmd[pos]=0;
+      if (!strcmp(cmd,"wifi")) {
+        if (!panel::server) panel::start();
+        if (panel::server) Serial.printf("%s (avoin) http://%s/\n",panel::ssid,panel::ip);
+        dirtypixels=true;
+      }
+      if (!strcmp(cmd,"diag")) {
+        char buf[640]; session::describe(buf,sizeof(buf)); Serial.println(buf);
+        if (panel::server) { panel::describeNetwork(buf,sizeof(buf)); Serial.println(buf); }
+        else Serial.println("VBT HTTP ei kaynnissa");
+      }
+      if (!strcmp(cmd,"touch")) session::requestTouchReset.store(true);
+      pos=0;
+    } else if (c>0 && pos+1<sizeof(cmd)) cmd[pos++]=char(c);
+  }
+}
+inline void begin() {
+  Serial.begin(115200);
+  pinMode(board::Boot,INPUT_PULLUP);
+  delay(150);
+  Serial.println("VBT 1.4 / Waveshare ESP32-S3-Touch-AMOLED-2.06");
+  lcd=displayDriver<Arduino_CO5300>();
+  if (!lcd || !lcd->begin()) {
+    lcd=nullptr;
+    Serial.println("CO5300:n alustus epaonnistui. Kayta komentoa wifi.");
+  } else {
+    lcd->setBrightness(150);
+    lcd->fillScreen(0);
+  }
+  usable=session::begin();
+  if (!usable) { Serial.println("VBT-tehtava ei kaynnistynyt, tarkista vapaa muisti ja levyvalinta.");return; }
+  panel::start();
+  lastInput=millis();
+  snapshot.revision=0;
+}
+inline void update() {
+  if (!usable) { delay(500);return; }
+  handleBoot();
+  serialInput();
+  board::Tap p{};
+  while (xQueueReceive(session::taps,&p,0)==pdTRUE) tap(p.x,p.y);
+  const uint32_t now=millis();
+  if (network && now-lastInput>=45000u) { network=false;dirtypixels=true; }
+  if (confirming && (now-confirmSince>=5000u || session::revision()!=confirmRevision)) {
+    confirming=false;dirtypixels=true;
+  }
+  if (snapshot.revision!=session::revision()) {
+    session::read(snapshot);
+    if (!snapshot.count) details=false;
+    if (!network) { dirtypixels=true; wake(); }
+  }
+  if (network && panel::server && (now-lastClients>=1000u || dirtypixels)) {
+    const unsigned live=WiFi.softAPgetStationNum();
+    const unsigned assigned=panel::leases.load(), tcp=panel::sockets.load();
+    const unsigned pages=panel::pages.load(), error=panel::lastError.load();
+    if (live!=clients || assigned!=leaseCount || tcp!=tcpCount || pages!=pageCount || error!=httpError) {
+      clients=live; leaseCount=assigned; tcpCount=tcp; pageCount=pages; httpError=error;
+      dirtypixels=true;
+    }
+    lastClients=now;
+  }
+  const bool touch=session::touchAvailable.load();
+  if (lastTouch!=touch) { lastTouch=touch;dirtypixels=true; }
+  if (lcd && dirtypixels && now-lastPaint>=70u) {
+    const watch::View ui{network,panel::server!=nullptr,panel::failed,confirming,touch,
+                         panel::ssid,clients,panel::ip,details,leaseCount,tcpCount,pageCount,httpError};
+    screen.render(snapshot,ui,*lcd);
+    lastPaint=millis();
+    dirtypixels=false;
+  }
+  if (!dimmed && millis()-lastInput>=60000u) {
+    if (lcd) lcd->setBrightness(25);
+    dimmed=true;
+  }
+  delay(8);
+}
+} // namespace device
+
+
+//WatchFont.h
+#pragma once
+#include <cstdint>
+// VBT Screen, 4-bit glyphs derived from Inter. SIL Open Font License 1.1, see OFL.txt.
+namespace watchfont {
+struct Glyph { uint32_t offset; uint8_t width, height; int8_t x,y; uint8_t advance; };
+struct Face { const Glyph *glyph; const uint8_t *alpha; };
+static const Glyph labelGlyph[]={
+{0,5,1,0,0,5},
+{3,5,13,0,-13,5},
+{36,8,13,0,-13,8},
+{88,11,13,0,-13,11},
+{160,11,18,0,-16,11},
+{259,17,13,0,-13,17},
+{370,11,13,0,-13,11},
+{442,5,13,0,-13,5},
+{475,6,17,0,-15,6},
+{526,6,17,0,-15,6},
+{577,9,13,0,-13,9},
+{636,11,10,0,-10,11},
+{691,5,5,0,-2,5},
+{704,8,7,0,-7,8},
+{732,5,3,0,-3,5},
+{740,6,16,0,-14,6},
+{788,11,13,0,-13,11},
+{860,7,13,0,-13,7},
+{906,10,13,0,-13,10},
+{971,11,13,0,-13,10},
+{1043,11,13,0,-13,11},
+{1115,10,13,0,-13,10},
+{1180,11,13,0,-13,11},
+{1252,10,13,0,-13,10},
+{1317,11,13,0,-13,11},
+{1389,11,13,0,-13,11},
+{1461,5,10,0,-10,5},
+{1486,5,13,0,-10,5},
+{1519,11,10,0,-10,11},
+{1574,11,9,0,-9,11},
+{1624,11,10,0,-10,11},
+{1679,9,13,0,-13,9},
+{1738,16,17,0,-13,16},
+{1874,12,13,0,-13,12},
+{1952,11,13,0,-13,11},
+{2024,12,13,0,-13,12},
+{2102,12,13,0,-13,12},
+{2180,10,13,0,-13,10},
+{2245,10,13,0,-13,10},
+{2310,13,13,0,-13,13},
+{2395,13,13,0,-13,13},
+{2480,5,13,0,-13,5},
+{2513,10,13,0,-13,10},
+{2578,11,13,0,-13,11},
+{2650,10,13,0,-13,10},
+{2715,15,13,0,-13,15},
+{2813,13,13,0,-13,13},
+{2898,13,13,0,-13,13},
+{2983,11,13,0,-13,11},
+{3055,13,14,0,-13,13},
+{3146,11,13,0,-13,11},
+{3218,11,13,0,-13,11},
+{3290,11,13,0,-13,11},
+{3362,13,13,0,-13,13},
+{3447,12,13,0,-13,12},
+{3525,17,13,0,-13,17},
+{3636,12,13,0,-13,12},
+{3714,12,13,0,-13,12},
+{3792,11,13,0,-13,11},
+{3864,6,18,0,-15,6},
+{3918,6,16,0,-14,6},
+{3966,6,18,0,-15,6},
+{4020,8,14,0,-14,8},
+{4076,8,3,0,-1,8},
+{4088,5,14,0,-14,5},
+{4123,10,10,0,-10,10},
+{4173,10,13,0,-13,10},
+{4238,10,10,0,-10,10},
+{4288,10,13,0,-13,10},
+{4353,10,10,0,-10,10},
+{4403,7,13,0,-13,6},
+{4449,10,14,0,-10,10},
+{4519,10,13,0,-13,10},
+{4584,4,14,0,-14,4},
+{4612,4,18,0,-14,4},
+{4648,9,13,0,-13,9},
+{4707,4,13,0,-13,4},
+{4733,15,10,0,-10,15},
+{4808,10,10,0,-10,10},
+{4858,10,10,0,-10,10},
+{4908,10,14,0,-10,10},
+{4978,10,14,0,-10,10},
+{5048,6,10,0,-10,6},
+{5078,9,10,0,-10,9},
+{5123,6,13,0,-13,6},
+{5162,10,10,0,-10,10},
+{5212,10,10,0,-10,10},
+{5262,14,10,0,-10,14},
+{5332,9,10,0,-10,9},
+{5377,10,14,0,-10,10},
+{5447,9,10,0,-10,9},
+{5492,7,17,0,-13,7},
+{5552,6,22,0,-18,6},
+{5618,7,17,0,-13,7},
+{5678,11,8,0,-8,11},
+{5722,10,14,0,-14,10},
+{5792,10,14,0,-14,10},
+{5862,12,17,0,-17,12},
+{5964,13,18,0,-18,13},
+};
+static const uint8_t labelAlpha[]={
+0,0,0,8,240,0,143,0,8,240,0,143,0,8,240,0,143,0,8,240,0,143,0,8,240,0,0,0,1,16,0,222,
+16,11,209,0,0,248,15,128,0,248,15,128,0,248,15,128,0,248,15,128,0,248,15,128,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7,192,2,242,0,0,169,
+0,78,0,0,12,112,7,192,0,223,255,255,255,246,6,143,118,109,166,32,4,240,0,229,0,0,109,0,31,48,1,42,
+178,37,242,16,159,255,255,255,250,3,78,132,75,196,48,1,243,0,184,0,0,63,16,13,96,0,5,224,0,244,0,0,
+0,0,72,0,0,0,0,8,240,0,0,0,0,143,0,0,0,3,174,253,129,0,4,253,207,175,192,0,204,8,240,127,
+96,15,128,143,1,83,0,221,24,240,0,0,4,254,223,16,0,0,2,158,254,145,0,0,0,143,159,209,0,0,8,240,
+79,96,40,32,143,0,247,2,250,8,240,111,80,9,252,207,175,176,0,6,207,253,112,0,0,0,143,0,0,0,0,4,
+128,0,0,0,60,253,48,0,4,209,0,0,13,215,221,0,1,212,0,0,0,248,8,240,0,138,0,0,0,14,178,190,
+0,62,16,0,0,0,111,255,96,12,80,0,0,0,0,36,32,7,176,0,0,0,0,0,0,2,226,0,0,0,0,0,
+0,0,198,2,207,194,0,0,0,0,107,0,188,60,192,0,0,0,46,32,15,128,143,0,0,0,11,112,0,248,8,240,
+0,0,5,192,0,11,231,235,0,0,1,227,0,0,44,252,32,0,0,26,238,161,0,0,10,248,143,160,0,0,233,0,
+159,0,0,14,144,11,208,0,0,158,41,245,0,0,1,239,245,0,0,0,78,250,0,0,0,79,168,246,8,240,12,192,
+10,243,189,0,248,0,29,239,144,13,192,0,63,242,0,111,199,141,255,128,0,92,254,179,143,80,0,248,0,15,128,0,
+248,0,15,128,0,248,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,116,0,5,
+243,0,12,192,0,47,112,0,111,48,0,158,0,0,203,0,0,233,0,0,248,0,0,248,0,0,233,0,0,203,0,0,
+158,0,0,95,64,0,30,144,0,9,224,0,2,246,7,64,0,10,208,0,4,244,0,0,233,0,0,173,0,0,127,32,
+0,79,64,0,47,96,0,15,128,0,15,128,0,31,112,0,63,80,0,127,32,0,189,0,1,248,0,7,242,0,13,144,
+0,0,0,248,0,0,69,15,129,128,5,234,252,234,16,1,207,246,0,5,218,252,234,16,69,15,129,128,0,0,248,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11,80,
+0,0,0,0,248,0,0,0,0,15,128,0,0,18,34,249,34,32,4,255,255,255,252,0,20,68,250,68,64,0,0,15,
+128,0,0,0,0,248,0,0,0,0,12,96,0,0,0,0,0,0,0,4,246,0,111,32,9,208,0,185,0,13,80,0,
+2,34,34,0,15,255,255,0,4,68,68,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,16,0,222,
+16,11,209,0,0,0,201,0,1,246,0,4,242,0,8,208,0,12,144,0,31,96,0,79,32,0,141,0,0,186,0,0,
+246,0,4,242,0,8,208,0,11,160,0,15,96,0,79,32,0,141,0,0,0,24,239,196,0,0,10,249,124,243,0,4,
+246,0,29,192,0,174,0,0,111,32,13,160,0,3,245,0,232,0,0,31,112,15,128,0,0,248,0,232,0,0,31,112,
+13,160,0,2,245,0,174,0,0,111,32,4,246,0,29,192,0,11,249,124,244,0,0,24,239,196,0,0,0,45,248,0,
+94,207,128,15,161,248,0,112,15,128,0,0,248,0,0,15,128,0,0,248,0,0,15,128,0,0,248,0,0,15,128,0,
+0,248,0,0,15,128,0,0,248,0,0,76,254,145,0,4,252,120,236,0,12,208,0,95,80,12,112,0,15,128,0,0,
+0,47,96,0,0,0,174,16,0,0,6,246,0,0,0,79,160,0,0,2,236,16,0,0,29,209,0,0,1,206,32,0,
+0,10,250,102,102,48,15,255,255,255,128,0,6,207,235,48,0,7,251,120,238,32,0,234,0,2,247,0,0,0,0,31,
+112,0,0,18,75,225,0,0,5,255,211,0,0,0,21,108,227,0,0,0,0,29,176,0,0,0,0,159,0,90,64,0,
+9,224,4,251,0,1,235,0,11,252,120,222,32,0,7,223,234,32,0,0,0,0,191,128,0,0,0,95,248,0,0,0,
+30,175,128,0,0,9,226,248,0,0,3,247,15,128,0,0,204,0,248,0,0,127,48,15,128,0,46,144,0,248,0,10,
+227,34,47,146,0,255,255,255,255,243,4,68,68,79,164,16,0,0,0,248,0,0,0,0,15,128,0,0,175,255,255,224,
+0,205,102,102,96,0,233,0,0,0,1,247,1,0,0,2,251,239,232,0,4,236,101,159,144,0,0,0,9,242,0,0,
+0,2,246,0,0,0,0,248,4,145,0,2,246,5,246,0,9,242,0,207,151,191,112,0,24,239,214,0,0,6,223,217,
+16,0,8,250,121,252,0,2,246,0,5,228,0,141,0,16,0,0,12,149,223,248,0,0,236,231,90,249,0,15,243,0,
+9,242,0,250,0,0,47,112,14,128,0,0,248,0,186,0,0,63,96,6,244,0,10,242,0,11,233,124,247,0,0,24,
+239,214,0,0,15,255,255,255,240,6,102,102,109,224,0,0,0,63,128,0,0,0,174,16,0,0,2,248,0,0,0,9,
+242,0,0,0,31,144,0,0,0,143,32,0,0,1,234,0,0,0,7,243,0,0,0,30,176,0,0,0,127,48,0,0,
+0,219,0,0,0,0,42,239,214,0,0,46,232,123,248,0,7,243,0,10,224,0,127,16,0,158,0,1,235,50,111,112,
+0,3,239,255,144,0,2,237,101,159,128,0,174,16,0,127,48,14,144,0,1,247,0,249,0,0,31,112,11,209,0,7,
+244,0,63,216,122,250,0,0,58,239,215,0,0,0,42,239,196,0,0,46,232,123,245,0,10,226,0,9,208,0,233,0,
+0,31,64,15,128,0,1,246,0,205,0,0,111,128,5,251,50,125,248,0,7,239,253,63,112,0,1,67,3,244,0,101,
+0,0,127,16,10,225,0,30,160,0,46,215,141,226,0,0,59,254,178,0,0,1,16,0,222,16,11,209,0,0,0,0,
+0,0,0,0,0,0,0,17,0,13,225,0,189,16,0,17,0,13,225,0,189,16,0,0,0,0,0,0,0,0,0,0,
+0,0,0,219,0,15,128,2,244,0,79,0,6,176,0,0,0,0,2,160,0,0,0,41,255,0,0,1,143,248,16,0,
+23,238,129,0,0,14,248,16,0,0,0,175,213,0,0,0,0,59,253,80,0,0,0,4,207,213,0,0,0,0,76,240,
+0,0,0,0,5,0,0,34,34,34,34,0,15,255,255,255,240,0,68,68,68,68,0,0,0,0,0,0,0,34,34,34,
+34,0,15,255,255,255,240,0,68,68,68,68,0,0,0,0,0,0,0,0,0,0,0,0,0,162,0,0,0,0,15,249,
+32,0,0,0,24,239,129,0,0,0,1,142,231,16,0,0,0,24,254,0,0,0,5,207,160,0,0,93,251,48,0,5,
+223,196,0,0,0,252,64,0,0,0,5,0,0,0,0,0,109,253,112,0,127,167,175,112,13,176,0,189,0,115,0,8,
+240,0,0,0,205,0,0,1,175,96,0,1,223,96,0,0,95,80,0,0,7,241,0,0,0,18,0,0,0,1,16,0,
+0,0,222,16,0,0,11,209,0,0,0,0,0,1,33,0,0,0,0,0,41,223,255,216,16,0,0,6,254,133,86,158,
+228,0,0,111,161,0,0,2,206,48,1,235,0,1,16,33,30,176,7,243,2,207,248,248,7,242,11,192,13,230,108,248,
+2,246,14,144,95,64,3,248,0,248,15,128,127,0,0,248,0,247,15,128,127,16,1,248,1,246,14,144,79,80,5,248,
+4,244,11,208,13,231,140,238,124,208,7,243,2,191,212,76,252,48,1,236,0,0,0,0,0,0,0,95,178,0,0,0,
+0,0,0,6,239,184,103,174,16,0,0,0,23,206,254,183,16,0,0,0,31,225,0,0,0,0,110,229,0,0,0,0,
+186,186,0,0,0,1,246,111,16,0,0,6,241,47,80,0,0,11,192,12,176,0,0,31,112,7,241,0,0,111,66,37,
+246,0,0,191,255,255,251,0,1,250,85,85,175,16,6,243,0,0,63,96,11,208,0,0,13,176,31,144,0,0,9,241,
+15,255,255,214,0,0,251,102,123,246,0,15,128,0,12,208,0,248,0,0,143,0,15,128,0,11,208,0,249,34,40,245,
+0,15,255,255,248,0,0,250,68,87,236,0,15,128,0,5,245,0,248,0,0,15,128,15,128,0,4,246,0,251,102,120,
+238,16,15,255,255,234,32,0,0,2,158,254,146,0,0,78,232,121,238,48,1,236,16,0,45,208,7,243,0,0,5,245,
+12,192,0,0,0,33,14,144,0,0,0,0,15,128,0,0,0,0,14,144,0,0,0,0,12,192,0,0,0,33,7,243,
+0,0,5,245,1,236,16,0,45,208,0,78,232,121,238,48,0,2,158,254,146,0,15,255,254,199,0,0,15,182,103,191,
+177,0,15,128,0,5,248,0,15,128,0,0,159,16,15,128,0,0,79,80,15,128,0,0,31,112,15,128,0,0,15,128,
+15,128,0,0,31,112,15,128,0,0,79,80,15,128,0,0,174,16,15,128,0,6,248,0,15,182,103,191,176,0,15,255,
+254,198,0,0,15,255,255,255,112,15,182,102,102,48,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,146,34,
+34,0,15,255,255,255,16,15,164,68,68,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,182,102,102,48,
+15,255,255,255,128,15,255,255,255,96,15,182,102,102,48,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,146,
+34,33,0,15,255,255,253,0,15,164,68,68,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,
+0,15,128,0,0,0,0,2,174,253,146,0,0,4,254,135,158,227,0,1,236,16,0,45,209,0,127,48,0,0,76,64,
+12,192,0,0,0,0,0,233,0,0,34,34,16,15,128,0,63,255,248,0,233,0,1,68,95,128,12,192,0,0,2,246,
+0,127,48,0,0,127,48,1,236,16,0,62,192,0,4,238,151,158,226,0,0,2,174,254,145,0,0,15,128,0,0,15,
+128,0,248,0,0,0,248,0,15,128,0,0,15,128,0,248,0,0,0,248,0,15,128,0,0,15,128,0,249,34,34,34,
+248,0,15,255,255,255,255,128,0,250,68,68,68,248,0,15,128,0,0,15,128,0,248,0,0,0,248,0,15,128,0,0,
+15,128,0,248,0,0,0,248,0,15,128,0,0,15,128,0,15,128,0,248,0,15,128,0,248,0,15,128,0,248,0,15,
+128,0,248,0,15,128,0,248,0,15,128,0,248,0,15,128,0,0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,
+0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,8,64,0,15,128,15,128,
+0,15,112,12,192,0,95,80,5,252,120,237,0,0,92,254,161,0,15,128,0,3,237,16,248,0,2,222,32,15,128,1,
+207,48,0,248,0,191,80,0,15,128,159,96,0,0,248,127,160,0,0,15,191,238,16,0,0,255,163,250,0,0,15,192,
+8,245,0,0,248,0,12,226,0,15,128,0,63,176,0,248,0,0,127,96,15,128,0,0,206,32,15,128,0,0,0,15,
+128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,
+0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,183,119,119,32,15,255,255,255,64,15,247,0,0,0,
+14,248,0,255,208,0,0,4,255,128,15,207,64,0,0,171,248,0,248,233,0,0,31,127,128,15,138,225,0,6,242,248,
+0,248,79,80,0,204,15,128,15,128,219,0,47,96,248,0,248,8,242,8,241,15,128,15,128,47,112,218,0,248,0,248,
+0,188,63,64,15,128,15,128,5,250,208,0,248,0,248,0,30,248,0,15,128,15,128,0,159,32,0,248,0,15,243,0,
+0,8,240,0,255,192,0,0,143,0,15,158,96,0,8,240,0,248,142,16,0,143,0,15,129,233,0,8,240,0,248,6,
+243,0,143,0,15,128,12,192,8,240,0,248,0,63,96,143,0,15,128,0,158,24,240,0,248,0,1,232,143,0,15,128,
+0,6,249,240,0,248,0,0,11,255,0,15,128,0,0,63,240,0,0,2,157,254,146,0,0,4,238,151,158,228,0,1,
+237,16,0,29,225,0,127,48,0,0,63,112,12,192,0,0,0,204,0,233,0,0,0,9,224,15,128,0,0,0,143,0,
+233,0,0,0,9,224,12,192,0,0,0,204,0,127,48,0,0,63,112,1,237,16,0,29,225,0,4,238,151,158,228,0,
+0,2,157,254,146,0,0,15,255,255,216,0,0,251,102,122,251,0,15,128,0,7,244,0,248,0,0,31,112,15,128,0,
+0,247,0,248,0,0,79,80,15,146,34,93,208,0,255,255,255,194,0,15,164,68,32,0,0,248,0,0,0,0,15,128,
+0,0,0,0,248,0,0,0,0,15,128,0,0,0,0,0,2,157,254,146,0,0,4,238,151,158,228,0,1,236,16,0,
+28,225,0,127,48,0,0,63,112,12,192,0,0,0,204,0,233,0,0,0,9,224,15,128,0,0,0,143,0,233,0,0,
+0,9,224,12,192,0,50,0,204,0,127,64,8,243,79,112,1,237,32,11,221,225,0,4,239,169,191,244,0,0,2,157,
+254,175,80,0,0,0,0,0,142,32,15,255,255,216,16,0,251,102,122,251,0,15,128,0,7,244,0,248,0,0,31,112,
+15,128,0,0,247,0,248,0,0,79,80,15,146,34,93,225,0,255,255,255,211,0,15,164,71,248,0,0,248,0,11,226,
+0,15,128,0,63,144,0,248,0,0,175,48,15,128,0,2,235,0,0,58,239,216,16,0,79,199,122,252,0,12,192,0,
+8,246,0,248,0,0,21,48,13,209,0,0,0,0,79,233,81,0,0,0,41,239,233,16,0,0,0,73,253,16,0,0,
+0,4,246,2,130,0,0,15,112,47,160,0,6,245,0,159,199,122,251,0,0,108,255,215,0,0,15,255,255,255,255,0,
+102,102,251,102,96,0,0,15,128,0,0,0,0,248,0,0,0,0,15,128,0,0,0,0,248,0,0,0,0,15,128,0,
+0,0,0,248,0,0,0,0,15,128,0,0,0,0,248,0,0,0,0,15,128,0,0,0,0,248,0,0,0,0,15,128,
+0,0,15,128,0,0,15,128,0,248,0,0,0,248,0,15,128,0,0,15,128,0,248,0,0,0,248,0,15,128,0,0,
+15,128,0,248,0,0,0,248,0,15,128,0,0,15,128,0,248,0,0,0,248,0,15,128,0,0,15,128,0,219,0,0,
+3,246,0,8,244,0,0,190,16,0,28,250,120,223,96,0,0,24,223,235,64,0,0,111,64,0,0,8,242,31,144,0,
+0,13,192,10,224,0,0,63,96,5,244,0,0,143,16,1,233,0,0,219,0,0,174,0,3,246,0,0,79,64,8,241,
+0,0,14,160,13,176,0,0,9,224,63,80,0,0,4,244,126,16,0,0,0,217,202,0,0,0,0,141,245,0,0,0,
+0,63,224,0,0,127,48,0,10,246,0,0,127,51,246,0,0,223,160,0,10,224,14,160,0,47,189,0,0,234,0,174,
+0,6,246,242,0,63,96,6,242,0,172,31,96,6,242,0,47,96,13,144,218,0,173,0,0,218,2,245,9,208,14,144,
+0,9,208,111,16,95,34,245,0,0,111,42,192,1,246,111,32,0,2,245,216,0,12,153,208,0,0,13,175,64,0,141,
+201,0,0,0,159,241,0,4,255,80,0,0,5,252,0,0,31,241,0,0,79,144,0,0,143,64,9,243,0,3,249,0,
+1,221,0,12,209,0,0,79,128,143,64,0,0,9,244,249,0,0,0,1,222,209,0,0,0,0,159,144,0,0,0,3,
+253,243,0,0,0,12,209,220,0,0,0,143,64,95,128,0,3,249,0,10,243,0,12,209,0,1,236,0,143,64,0,0,
+95,112,79,144,0,0,46,176,10,242,0,0,159,48,2,235,0,3,249,0,0,127,80,12,225,0,0,13,208,95,96,0,
+0,4,246,220,0,0,0,0,190,243,0,0,0,0,47,160,0,0,0,0,15,128,0,0,0,0,15,128,0,0,0,0,
+15,128,0,0,0,0,15,128,0,0,0,0,15,128,0,0,15,255,255,255,255,0,102,102,102,127,176,0,0,0,10,226,
+0,0,0,6,247,0,0,0,2,235,0,0,0,0,190,32,0,0,0,111,96,0,0,0,46,176,0,0,0,11,226,0,
+0,0,6,246,0,0,0,2,234,0,0,0,0,191,118,102,102,96,15,255,255,255,255,0,0,34,33,0,255,246,0,250,
+66,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,
+248,0,0,248,0,0,249,33,0,255,246,0,68,66,141,0,0,79,32,0,15,96,0,11,160,0,8,208,0,4,242,0,
+0,246,0,0,186,0,0,141,0,0,79,32,0,31,96,0,12,144,0,8,208,0,4,242,0,1,246,0,0,201,1,34,
+16,13,255,128,4,79,128,0,15,128,0,15,128,0,15,128,0,15,128,0,15,128,0,15,128,0,15,128,0,15,128,0,
+15,128,0,15,128,0,15,128,0,15,128,2,47,128,13,255,128,4,68,32,0,4,64,0,0,47,242,0,0,159,249,0,
+1,232,142,16,6,242,47,96,12,176,11,192,44,64,4,194,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,34,34,34,34,255,255,255,255,68,68,68,68,6,209,0,30,112,0,109,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,75,239,179,0,
+4,253,119,222,32,5,161,0,47,96,0,0,0,47,128,0,73,189,255,128,7,252,134,47,128,14,160,0,15,128,14,144,
+0,111,128,10,249,121,223,128,1,158,251,47,128,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,134,239,179,
+0,15,205,120,238,32,15,242,0,47,144,15,160,0,11,208,15,128,0,8,240,15,128,0,8,240,15,176,0,11,208,15,
+242,0,63,128,15,189,136,238,32,15,133,239,179,0,0,25,239,197,0,1,222,135,207,96,8,243,0,11,176,13,176,0,
+0,0,15,128,0,0,0,15,128,0,0,0,13,176,0,1,0,8,243,0,11,192,1,222,135,191,96,0,25,239,197,0,
+0,0,0,8,240,0,0,0,8,240,0,0,0,8,240,0,43,254,120,240,1,238,135,221,240,8,242,0,47,240,13,176,
+0,10,240,15,128,0,8,240,15,128,0,8,240,13,176,0,11,240,8,243,0,47,240,1,238,136,236,240,0,43,254,104,
+240,0,42,238,179,0,1,222,135,222,48,8,226,0,30,160,13,162,34,42,224,15,255,255,255,240,15,164,68,68,64,13,
+160,0,0,0,8,242,0,11,128,1,222,135,207,80,0,42,239,196,0,0,43,253,0,12,231,80,0,248,0,12,255,255,
+160,86,251,100,0,15,128,0,0,248,0,0,15,128,0,0,248,0,0,15,128,0,0,248,0,0,15,128,0,0,248,0,
+0,0,42,239,177,232,1,222,135,187,248,8,244,0,10,248,12,176,0,3,248,15,128,0,0,248,15,128,0,0,248,13,
+176,0,3,248,9,243,0,9,248,1,238,135,187,248,0,42,239,161,248,0,0,0,0,248,2,145,0,5,245,4,253,135,
+159,192,0,59,239,217,16,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,15,133,223,196,0,15,172,120,238,16,
+15,209,0,95,96,15,144,0,15,128,15,128,0,15,128,15,128,0,15,128,15,128,0,15,128,15,128,0,15,128,15,128,
+0,15,128,15,128,0,15,128,0,0,13,208,12,192,0,0,8,240,8,240,8,240,8,240,8,240,8,240,8,240,8,240,
+8,240,8,240,0,0,13,208,12,192,0,0,8,240,8,240,8,240,8,240,8,240,8,240,8,240,8,240,8,240,8,240,
+8,240,9,224,126,176,251,32,15,176,0,0,0,251,0,0,0,15,176,0,0,0,251,0,9,244,15,176,9,244,0,251,
+9,244,0,15,185,245,0,0,255,255,48,0,15,245,237,16,0,251,4,249,0,15,176,9,244,0,251,0,29,209,15,176,
+0,79,160,15,128,15,128,15,128,15,128,15,128,15,128,15,128,15,128,15,128,15,128,15,128,15,128,15,128,15,134,238,
+144,76,252,64,0,252,183,175,158,135,222,32,15,192,0,175,64,3,246,0,248,0,8,240,0,31,112,15,128,0,143,0,
+0,247,0,248,0,8,240,0,15,112,15,128,0,143,0,0,247,0,248,0,8,240,0,15,112,15,128,0,143,0,0,247,
+0,248,0,8,240,0,15,112,15,135,223,195,0,15,237,120,238,16,15,209,0,95,96,15,144,0,15,128,15,128,0,15,
+128,15,128,0,15,128,15,128,0,15,128,15,128,0,15,128,15,128,0,15,128,15,128,0,15,128,0,25,239,197,0,1,
+222,135,191,96,8,243,0,10,225,13,176,0,3,245,15,128,0,1,247,15,128,0,0,247,13,176,0,3,245,8,243,0,
+10,225,1,222,135,191,96,0,25,239,197,0,15,134,239,179,0,15,189,120,238,32,15,242,0,47,144,15,160,0,11,208,
+15,128,0,8,240,15,128,0,8,240,15,176,0,11,208,15,242,0,63,128,15,222,136,238,16,15,135,239,178,0,15,128,
+0,0,0,15,128,0,0,0,15,128,0,0,0,15,128,0,0,0,0,59,254,104,240,2,238,135,220,240,9,242,0,47,
+240,13,176,0,10,240,15,128,0,8,240,15,128,0,8,240,13,176,0,11,240,9,243,0,47,240,2,238,136,219,240,0,
+59,254,104,240,0,0,0,8,240,0,0,0,8,240,0,0,0,8,240,0,0,0,8,240,15,136,236,15,220,117,15,209,
+0,15,128,0,15,128,0,15,128,0,15,128,0,15,128,0,15,128,0,15,128,0,0,141,253,112,0,159,151,175,96,15,
+144,0,134,0,220,16,0,0,5,239,183,32,0,1,106,239,96,0,0,0,190,2,197,0,9,224,12,232,122,249,0,26,
+239,215,0,0,132,0,0,248,0,0,248,0,111,255,246,38,251,99,0,248,0,0,248,0,0,248,0,0,248,0,0,248,
+0,0,248,0,0,205,115,0,60,248,15,128,0,15,128,15,128,0,15,128,15,128,0,15,128,15,128,0,15,128,15,128,
+0,15,128,15,128,0,15,128,15,128,0,31,128,13,192,0,111,128,7,251,121,207,128,0,142,251,47,128,111,64,0,11,
+224,30,144,0,31,144,10,224,0,95,48,5,244,0,173,0,0,233,1,248,0,0,158,5,242,0,0,79,74,192,0,0,
+13,142,112,0,0,8,239,32,0,0,3,251,0,0,79,64,0,237,0,6,243,31,128,3,255,32,10,224,11,192,7,205,
+96,14,144,7,241,11,154,160,63,80,2,245,14,86,208,111,16,0,217,63,18,242,172,0,0,156,124,0,214,232,0,0,
+95,184,0,171,243,0,0,31,244,0,111,224,0,0,11,241,0,47,160,0,47,144,0,143,48,143,48,63,128,0,220,11,
+209,0,4,250,244,0,0,10,250,0,0,0,207,176,0,0,111,111,96,0,46,160,174,16,10,225,1,234,5,246,0,6,
+245,111,64,0,10,224,31,144,0,31,144,10,208,0,95,64,5,244,0,173,0,1,233,1,248,0,0,173,5,243,0,0,
+79,58,208,0,0,14,142,112,0,0,9,239,32,0,0,4,252,0,0,0,2,246,0,0,0,7,241,0,0,5,142,160,
+0,0,10,250,16,0,0,15,255,255,255,0,102,102,127,176,0,0,9,226,0,0,5,247,0,0,1,235,0,0,0,174,
+32,0,0,95,96,0,0,46,176,0,0,11,248,102,102,0,255,255,255,240,0,4,207,0,2,253,112,0,111,48,0,7,
+240,0,0,127,0,0,7,240,0,0,143,0,0,77,224,0,15,247,0,0,126,160,0,0,143,0,0,7,240,0,0,127,
+0,0,7,241,0,0,79,146,0,0,175,240,0,0,36,0,0,132,0,0,248,0,0,248,0,0,248,0,0,248,0,0,
+248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,
+0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,0,248,0,15,197,0,0,125,242,0,0,63,96,0,0,248,0,
+0,15,128,0,0,248,0,0,15,144,0,0,237,64,0,7,255,0,0,174,112,0,15,144,0,0,248,0,0,15,128,0,
+1,247,0,2,159,80,0,255,160,0,4,32,0,0,0,1,0,0,0,0,61,252,32,12,96,12,213,189,70,245,0,232,
+0,159,252,0,0,0,0,52,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,16,0,0,
+109,0,214,0,0,92,0,197,0,0,0,0,0,0,0,75,239,179,0,3,253,119,222,32,4,161,0,47,96,0,0,0,
+47,128,0,73,189,255,128,7,252,134,47,128,14,160,0,15,128,14,144,0,111,128,10,249,121,223,128,1,158,251,47,128,
+0,1,0,16,0,0,109,0,214,0,0,92,0,197,0,0,0,0,0,0,0,25,239,197,0,1,222,135,191,96,8,243,
+0,10,225,13,176,0,3,245,15,128,0,1,247,15,128,0,0,247,13,176,0,3,245,8,243,0,10,225,1,222,135,191,
+96,0,25,239,197,0,0,5,192,12,80,0,0,6,208,13,96,0,0,0,16,1,0,0,0,0,0,0,0,0,0,0,
+95,244,0,0,0,0,158,249,0,0,0,0,234,189,0,0,0,4,246,127,48,0,0,9,242,63,128,0,0,13,192,13,
+208,0,0,63,112,8,243,0,0,143,82,37,247,0,0,207,255,255,252,0,2,250,85,85,175,32,7,243,0,0,63,112,
+12,208,0,0,13,192,31,144,0,0,9,241,0,0,16,0,16,0,0,0,13,96,109,0,0,0,0,197,5,192,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,41,223,233,32,0,0,78,233,121,238,64,0,30,209,0,1,222,16,
+7,243,0,0,3,247,0,204,0,0,0,12,192,14,144,0,0,0,158,0,248,0,0,0,8,240,14,144,0,0,0,158,
+0,204,0,0,0,12,192,7,243,0,0,3,247,0,30,209,0,1,222,16,0,78,233,121,238,64,0,0,41,223,233,32,
+0,
+};
+static const Face label={labelGlyph,labelAlpha};
+static const Glyph buttonGlyph[]={
+{0,5,1,0,0,5},
+{3,7,16,0,-16,7},
+{59,12,16,0,-16,12},
+{155,15,16,0,-16,14},
+{275,14,20,0,-18,14},
+{415,22,16,0,-16,22},
+{591,15,16,0,-16,15},
+{711,7,16,0,-16,7},
+{767,8,20,0,-17,8},
+{847,8,20,0,-17,8},
+{927,12,16,0,-16,12},
+{1023,15,12,0,-12,15},
+{1113,7,7,0,-3,7},
+{1138,10,8,0,-8,10},
+{1178,7,4,0,-4,7},
+{1192,9,19,0,-17,9},
+{1278,15,16,0,-16,15},
+{1398,9,16,0,-16,9},
+{1470,14,16,0,-16,14},
+{1582,14,16,0,-16,14},
+{1694,15,16,0,-16,15},
+{1814,14,16,0,-16,14},
+{1926,14,16,0,-16,14},
+{2038,13,16,0,-16,13},
+{2142,14,16,0,-16,14},
+{2254,14,16,0,-16,14},
+{2366,7,12,0,-12,7},
+{2408,8,16,0,-12,8},
+{2472,15,13,0,-13,15},
+{2570,15,10,0,-10,15},
+{2645,15,13,0,-13,15},
+{2743,12,16,0,-16,12},
+{2839,22,20,0,-16,22},
+{3059,17,16,0,-16,16},
+{3195,15,16,0,-16,15},
+{3315,16,16,0,-16,16},
+{3443,16,16,0,-16,16},
+{3571,13,16,0,-16,13},
+{3675,13,16,0,-16,13},
+{3779,17,16,0,-16,17},
+{3915,16,16,0,-16,16},
+{4043,6,16,0,-16,6},
+{4091,13,16,0,-16,13},
+{4195,16,16,0,-16,16},
+{4323,12,16,0,-16,12},
+{4419,21,16,0,-16,20},
+{4587,17,16,0,-16,17},
+{4723,17,16,0,-16,17},
+{4859,14,16,0,-16,14},
+{4971,17,17,0,-16,17},
+{5116,14,16,0,-16,14},
+{5228,14,16,0,-16,14},
+{5340,15,16,0,-16,15},
+{5460,16,16,0,-16,16},
+{5588,16,16,0,-16,16},
+{5716,23,16,0,-16,23},
+{5900,16,16,0,-16,16},
+{6028,16,16,0,-16,16},
+{6156,15,16,0,-16,15},
+{6276,8,20,0,-17,8},
+{6356,9,19,0,-17,9},
+{6442,8,20,0,-17,8},
+{6522,11,16,0,-16,11},
+{6610,10,3,0,-1,10},
+{6625,8,16,0,-16,8},
+{6689,13,12,0,-12,13},
+{6767,14,16,0,-16,14},
+{6879,13,12,0,-12,13},
+{6957,14,16,0,-16,14},
+{7069,13,12,0,-12,13},
+{7147,9,17,0,-17,9},
+{7224,14,16,0,-12,14},
+{7336,14,16,0,-16,14},
+{7448,6,17,0,-17,6},
+{7499,6,21,0,-17,6},
+{7562,13,16,0,-16,13},
+{7666,6,16,0,-16,6},
+{7714,20,12,0,-12,20},
+{7834,14,12,0,-12,14},
+{7918,14,12,0,-12,14},
+{8002,14,16,0,-12,14},
+{8114,14,16,0,-12,14},
+{8226,9,13,0,-13,9},
+{8285,12,12,0,-12,12},
+{8357,8,15,0,-15,8},
+{8417,14,12,0,-12,14},
+{8501,13,12,0,-12,13},
+{8579,19,12,0,-12,19},
+{8693,13,12,0,-12,13},
+{8771,13,16,0,-12,13},
+{8875,13,12,0,-12,13},
+{8953,10,20,0,-17,10},
+{9053,8,26,0,-21,8},
+{9157,10,20,0,-17,10},
+{9257,15,9,0,-9,15},
+{9325,13,17,0,-17,13},
+{9436,14,17,0,-17,14},
+{9555,17,20,0,-20,16},
+{9725,17,21,0,-21,17},
+};
+static const uint8_t buttonAlpha[]={
+0,0,0,0,255,244,0,15,255,64,0,255,244,0,15,255,64,0,255,244,0,15,255,64,0,255,244,0,15,255,64,0,
+255,244,0,15,255,64,0,255,244,0,0,0,0,0,126,160,0,14,255,48,0,239,243,0,7,250,0,0,255,244,15,255,
+64,0,255,244,15,255,64,0,255,244,15,255,64,0,255,244,15,255,64,0,255,244,15,255,64,0,255,244,15,255,64,0,
+255,244,15,255,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,175,192,1,
+255,96,0,0,12,249,0,63,244,0,0,0,255,112,6,255,16,0,0,47,244,0,143,224,0,8,255,255,255,255,255,254,
+0,175,255,255,255,255,255,192,6,141,253,136,143,250,133,0,0,207,144,3,255,64,0,0,14,247,0,95,241,0,3,136,
+255,168,139,255,136,16,143,255,255,255,255,255,224,10,255,255,255,255,255,252,0,0,159,192,0,255,96,0,0,12,250,0,
+63,244,0,0,0,239,112,5,255,16,0,0,47,245,0,143,224,0,0,0,0,0,63,0,0,0,0,0,0,63,0,0,
+0,0,3,157,255,218,64,0,0,127,255,255,255,249,0,5,255,251,159,223,255,112,12,255,128,63,11,255,208,15,255,80,
+63,3,136,128,14,255,194,63,0,0,0,9,255,255,223,64,0,0,1,207,255,255,254,129,0,0,6,207,255,255,252,16,
+0,0,2,127,239,255,144,0,0,0,63,26,255,224,126,235,0,63,5,255,240,79,255,64,63,10,255,192,13,255,251,159,
+207,255,96,2,223,255,255,255,249,0,0,22,190,255,218,64,0,0,0,0,63,0,0,0,0,0,0,63,0,0,0,0,
+7,223,216,0,0,0,79,244,0,0,0,143,255,255,128,0,1,223,144,0,0,0,239,200,191,224,0,9,253,16,0,0,
+0,255,48,63,240,0,79,244,0,0,0,0,239,184,191,224,1,223,128,0,0,0,0,143,255,255,128,9,253,16,0,0,
+0,0,8,223,216,0,79,243,0,0,0,0,0,0,0,0,1,223,128,0,0,0,0,0,0,0,0,9,253,0,92,236,
+112,0,0,0,0,0,79,243,5,255,255,248,0,0,0,0,1,223,128,12,248,5,254,0,0,0,0,9,252,0,15,242,
+0,255,32,0,0,0,79,243,0,15,243,1,255,32,0,0,1,223,128,0,13,253,140,255,16,0,0,9,252,0,0,6,
+255,255,249,0,0,0,79,243,0,0,0,109,253,128,0,0,2,157,254,163,0,0,0,2,239,255,255,243,0,0,0,175,
+254,139,255,192,0,0,14,255,96,14,255,0,0,0,239,246,1,255,208,0,0,11,255,195,223,247,0,0,0,63,255,255,
+250,0,0,0,0,159,255,248,0,0,0,0,111,255,255,80,15,255,0,95,255,239,255,67,255,208,12,255,161,207,254,175,
+251,0,255,245,1,223,255,255,96,13,255,128,2,223,255,208,0,143,255,184,175,255,251,0,0,191,255,255,255,255,250,0,
+0,107,239,234,67,239,248,0,255,244,0,15,255,64,0,255,244,0,15,255,64,0,255,244,0,15,255,64,0,255,244,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,143,248,0,1,239,242,0,7,255,176,0,12,255,96,0,47,255,32,0,111,253,0,0,159,250,0,0,191,248,0,0,
+223,246,0,0,255,245,0,0,255,244,0,0,239,245,0,0,223,246,0,0,191,249,0,0,143,252,0,0,79,255,16,0,
+14,255,96,0,8,255,176,0,1,255,242,0,0,143,248,79,252,0,0,13,255,80,0,7,255,176,0,2,255,241,0,0,
+223,246,0,0,159,250,0,0,111,253,0,0,79,255,16,0,47,255,48,0,15,255,64,0,15,255,64,0,31,255,64,0,
+47,255,32,0,79,255,0,0,143,252,0,0,207,248,0,2,255,243,0,7,255,192,0,13,255,80,0,79,252,0,0,0,
+0,15,208,0,0,0,81,15,208,37,0,2,254,95,214,238,16,2,175,255,255,249,16,0,4,239,254,48,0,2,159,255,
+255,248,16,2,254,95,214,238,16,0,81,15,208,37,0,0,0,15,208,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,255,244,0,0,0,0,0,15,255,64,0,0,0,0,0,255,244,0,0,0,0,0,15,255,64,0,0,0,255,255,
+255,255,255,240,0,15,255,255,255,255,255,0,0,136,136,255,250,136,128,0,0,0,15,255,64,0,0,0,0,0,255,244,
+0,0,0,0,0,15,255,64,0,0,0,0,0,255,244,0,0,0,0,0,0,0,0,0,0,0,223,245,0,15,255,16,
+2,255,176,0,79,247,0,6,255,48,0,143,208,0,10,249,0,0,8,136,136,136,0,15,255,255,255,0,15,255,255,255,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,110,160,0,14,255,
+48,0,239,243,0,6,234,0,0,0,10,255,32,0,0,239,208,0,0,63,249,0,0,7,255,80,0,0,207,241,0,0,
+31,251,0,0,5,255,112,0,0,159,243,0,0,13,254,0,0,2,255,160,0,0,111,246,0,0,10,255,32,0,0,239,
+208,0,0,63,249,0,0,7,255,80,0,0,191,241,0,0,31,252,0,0,4,255,128,0,0,159,243,0,0,0,0,0,
+91,239,235,80,0,0,0,175,255,255,255,160,0,0,143,255,184,191,255,128,0,47,255,112,0,127,255,32,8,255,208,0,
+0,223,248,0,191,248,0,0,8,255,176,14,255,96,0,0,111,254,0,255,244,0,0,4,255,240,15,255,64,0,0,79,
+255,0,239,246,0,0,6,255,224,12,255,128,0,0,143,252,0,143,253,0,0,13,255,128,2,255,247,0,7,255,242,0,
+9,255,251,139,255,249,0,0,10,255,255,255,250,0,0,0,5,190,254,181,0,0,0,3,207,255,64,8,255,255,244,12,
+255,255,255,64,255,195,255,244,15,112,15,255,64,48,0,255,244,0,0,15,255,64,0,0,255,244,0,0,15,255,64,0,
+0,255,244,0,0,15,255,64,0,0,255,244,0,0,15,255,64,0,0,255,244,0,0,15,255,64,0,0,255,244,0,4,
+174,254,198,0,0,0,143,255,255,255,193,0,5,255,252,138,255,250,0,12,255,176,0,111,255,32,14,255,80,0,31,255,
+64,0,0,0,0,31,255,48,0,0,0,0,143,254,0,0,0,0,5,255,246,0,0,0,0,95,255,160,0,0,0,6,
+255,252,16,0,0,0,127,255,177,0,0,0,8,255,251,16,0,0,0,159,255,177,0,0,0,9,255,255,136,136,136,32,
+15,255,255,255,255,255,64,15,255,255,255,255,255,64,0,4,173,254,199,16,0,0,159,255,255,255,210,0,7,255,252,137,
+255,252,0,13,255,144,0,79,255,48,6,102,32,0,15,255,64,0,0,0,0,95,255,16,0,0,6,138,255,246,0,0,
+0,13,255,253,64,0,0,0,13,255,255,248,0,0,0,0,1,110,255,112,0,0,0,0,7,255,208,8,136,32,0,5,
+255,240,13,255,160,0,11,255,192,6,255,252,136,223,255,96,0,143,255,255,255,248,0,0,3,157,255,217,48,0,0,0,
+0,4,255,255,64,0,0,0,0,223,255,244,0,0,0,0,143,255,255,64,0,0,0,47,255,255,244,0,0,0,11,255,
+159,255,64,0,0,5,255,209,255,244,0,0,1,239,244,15,255,64,0,0,159,250,0,255,244,0,0,63,254,16,15,255,
+64,0,12,255,96,0,255,244,0,6,255,232,136,143,255,168,0,143,255,255,255,255,255,240,8,255,255,255,255,255,255,0,
+0,0,0,0,255,244,0,0,0,0,0,15,255,64,0,0,0,0,0,255,244,0,0,239,255,255,255,255,16,0,255,255,
+255,255,255,16,2,255,232,136,136,136,16,3,255,192,0,0,0,0,5,255,176,0,0,0,0,6,255,144,87,116,0,0,
+7,255,189,255,255,195,0,9,255,255,255,255,254,16,6,189,196,1,127,255,144,0,0,0,0,9,255,208,0,0,0,0,
+5,255,240,8,136,32,0,6,255,224,13,255,160,0,29,255,160,6,255,252,137,239,255,48,0,143,255,255,255,228,0,0,
+3,173,255,200,32,0,0,0,74,239,234,64,0,0,8,255,255,255,249,0,0,127,255,168,191,255,96,1,239,246,0,9,
+255,224,7,255,192,0,2,102,96,11,255,128,38,118,16,0,13,255,88,255,255,230,0,15,255,191,255,255,255,80,15,255,
+251,32,78,255,208,14,255,209,0,4,255,243,13,255,160,0,0,255,244,9,255,176,0,2,255,243,4,255,244,0,9,255,
+224,0,191,255,168,207,255,96,0,27,255,255,255,248,0,0,0,107,239,234,64,0,15,255,255,255,255,255,0,255,255,255,
+255,255,240,8,136,136,136,191,254,0,0,0,0,13,255,128,0,0,0,5,255,225,0,0,0,0,207,248,0,0,0,0,
+95,254,16,0,0,0,12,255,128,0,0,0,4,255,241,0,0,0,0,207,249,0,0,0,0,79,255,32,0,0,0,11,
+255,144,0,0,0,3,255,242,0,0,0,0,191,250,0,0,0,0,63,255,32,0,0,0,10,255,160,0,0,0,0,1,
+124,239,235,80,0,0,45,255,255,255,251,16,0,223,255,168,191,255,128,3,255,245,0,9,255,224,4,255,240,0,5,255,
+224,1,239,245,0,9,255,160,0,111,255,168,191,253,32,0,5,239,255,255,145,0,0,127,255,255,255,250,16,6,255,230,
+16,77,255,160,13,255,112,0,3,255,242,15,255,80,0,1,255,244,13,255,176,0,7,255,242,6,255,253,136,191,255,160,
+0,143,255,255,255,251,16,0,3,157,255,218,80,0,0,2,157,255,200,16,0,0,94,255,255,255,227,0,3,255,254,137,
+239,254,16,10,255,209,0,45,255,128,14,255,96,0,7,255,208,15,255,80,0,5,255,242,14,255,144,0,10,255,243,9,
+255,247,17,143,255,244,2,239,255,255,251,255,244,0,61,255,255,178,255,242,0,0,87,115,4,255,224,5,119,64,0,8,
+255,176,9,255,209,0,62,255,80,2,255,253,137,239,251,0,0,94,255,255,255,193,0,0,2,157,254,198,0,0,0,110,
+160,0,14,255,48,0,239,243,0,6,234,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,110,160,0,14,255,
+48,0,239,243,0,6,234,0,0,110,160,0,0,239,243,0,0,239,243,0,0,110,160,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,223,224,0,0,255,160,0,2,255,96,0,4,255,32,0,6,254,0,0,
+8,250,0,0,10,246,0,0,0,0,0,0,0,0,48,0,0,0,0,0,5,191,0,0,0,0,1,125,255,240,0,0,
+0,41,239,255,253,0,0,4,191,255,255,164,0,0,12,255,255,215,16,0,0,0,255,253,64,0,0,0,0,15,255,253,
+113,0,0,0,0,58,255,255,250,64,0,0,0,2,142,255,255,215,0,0,0,0,22,223,255,240,0,0,0,0,0,75,
+255,0,0,0,0,0,0,2,144,0,0,136,136,136,136,136,128,0,15,255,255,255,255,255,0,0,255,255,255,255,255,240,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,136,136,136,136,136,0,0,255,255,255,255,255,240,0,15,
+255,255,255,255,255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,48,0,0,0,0,0,0,15,181,0,
+0,0,0,0,0,255,253,113,0,0,0,0,13,255,255,233,32,0,0,0,4,175,255,255,180,0,0,0,0,23,223,255,
+252,0,0,0,0,0,77,255,240,0,0,0,1,125,255,255,0,0,0,74,255,255,250,48,0,7,223,255,254,130,0,0,
+0,255,255,214,16,0,0,0,15,251,64,0,0,0,0,0,146,0,0,0,0,0,0,0,23,207,253,146,0,1,223,255,
+255,255,64,9,255,250,142,255,224,14,255,128,3,255,243,5,85,32,1,255,244,0,0,0,9,255,225,0,0,2,191,255,
+96,0,0,30,255,229,0,0,0,127,253,32,0,0,0,175,246,0,0,0,0,121,147,0,0,0,0,0,0,0,0,0,
+0,126,160,0,0,0,0,239,243,0,0,0,0,239,243,0,0,0,0,127,160,0,0,0,0,0,22,173,239,237,166,16,
+0,0,0,0,24,255,255,255,255,255,231,0,0,0,2,223,255,252,152,137,223,255,193,0,0,29,255,248,16,0,0,3,
+207,252,0,0,159,255,64,4,119,48,136,11,255,128,2,255,247,2,223,255,249,255,1,239,241,7,255,224,29,255,255,255,
+255,0,143,246,11,255,144,127,246,17,94,255,0,63,250,13,255,96,207,128,0,6,255,0,31,252,15,255,64,239,48,0,
+3,255,0,15,253,15,255,64,255,48,0,3,255,0,31,252,14,255,96,239,80,0,5,255,0,47,250,12,255,128,191,193,
+0,12,255,16,127,247,8,255,208,95,253,136,223,255,169,255,242,3,255,246,10,255,255,252,159,255,255,112,0,191,254,48,
+125,254,161,25,239,198,0,0,46,255,247,16,0,0,0,0,0,0,0,3,239,255,251,152,137,190,48,0,0,0,0,42,
+255,255,255,255,255,160,0,0,0,0,0,39,189,255,237,167,32,0,0,0,0,1,255,255,208,0,0,0,0,0,111,255,
+255,48,0,0,0,0,11,255,255,249,0,0,0,0,1,255,248,255,224,0,0,0,0,111,253,31,255,80,0,0,0,11,
+255,160,207,250,0,0,0,2,255,245,8,255,225,0,0,0,127,255,16,63,255,96,0,0,12,255,176,0,223,251,0,0,
+2,255,246,0,8,255,242,0,0,127,255,255,255,255,255,112,0,13,255,255,255,255,255,252,0,3,255,250,136,136,139,255,
+243,0,143,255,16,0,0,47,255,128,13,255,176,0,0,0,191,253,4,255,246,0,0,0,6,255,244,15,255,255,255,218,
+48,0,0,255,255,255,255,255,80,0,15,255,168,137,239,254,16,0,255,244,0,4,255,243,0,15,255,64,0,15,255,64,
+0,255,244,0,5,255,225,0,15,255,168,138,255,245,0,0,255,255,255,255,231,0,0,15,255,255,255,255,253,32,0,255,
+244,0,4,223,252,0,15,255,64,0,3,255,242,0,255,244,0,0,15,255,64,15,255,64,0,5,255,242,0,255,250,136,
+138,255,252,0,15,255,255,255,255,254,48,0,255,255,255,255,200,16,0,0,0,23,206,254,183,16,0,0,4,239,255,255,
+255,211,0,0,79,255,233,138,255,254,32,0,223,252,16,0,45,255,160,6,255,242,0,0,5,255,241,11,255,160,0,0,
+1,102,97,13,255,96,0,0,0,0,0,15,255,80,0,0,0,0,0,15,255,64,0,0,0,0,0,13,255,96,0,0,
+0,0,0,11,255,144,0,0,1,102,97,6,255,225,0,0,5,255,241,1,223,252,16,0,45,255,160,0,79,255,233,138,
+255,254,32,0,4,239,255,255,255,210,0,0,0,23,206,254,182,0,0,15,255,255,254,201,32,0,0,15,255,255,255,255,
+248,0,0,15,255,168,137,223,255,128,0,15,255,64,0,8,255,244,0,15,255,64,0,0,191,250,0,15,255,64,0,0,
+95,255,0,15,255,64,0,0,47,255,48,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,
+47,255,48,15,255,64,0,0,95,255,0,15,255,64,0,0,191,250,0,15,255,64,0,8,255,243,0,15,255,168,137,223,
+255,128,0,15,255,255,255,255,247,0,0,15,255,255,254,200,32,0,0,15,255,255,255,255,248,0,255,255,255,255,255,128,
+15,255,168,136,136,132,0,255,244,0,0,0,0,15,255,64,0,0,0,0,255,244,0,0,0,0,15,255,64,0,0,0,
+0,255,255,255,255,255,0,15,255,255,255,255,240,0,255,250,136,136,136,0,15,255,64,0,0,0,0,255,244,0,0,0,
+0,15,255,64,0,0,0,0,255,250,136,136,136,64,15,255,255,255,255,248,0,255,255,255,255,255,128,15,255,255,255,255,
+248,0,255,255,255,255,255,128,15,255,168,136,136,132,0,255,244,0,0,0,0,15,255,64,0,0,0,0,255,244,0,0,
+0,0,15,255,64,0,0,0,0,255,250,136,136,136,0,15,255,255,255,255,240,0,255,255,255,255,255,0,15,255,64,0,
+0,0,0,255,244,0,0,0,0,15,255,64,0,0,0,0,255,244,0,0,0,0,15,255,64,0,0,0,0,255,244,0,
+0,0,0,0,0,23,206,254,182,0,0,0,0,78,255,255,255,252,32,0,0,63,255,233,138,255,253,16,0,13,255,177,
+0,4,255,249,0,6,255,225,0,0,8,255,224,0,175,249,0,0,0,1,17,0,13,255,96,0,0,0,0,0,0,255,
+244,0,3,136,136,136,32,15,255,64,0,111,255,255,244,0,223,246,0,6,255,255,255,64,11,255,144,0,0,1,255,243,
+0,111,254,16,0,0,95,255,16,1,223,251,16,0,45,255,144,0,4,255,254,152,174,255,225,0,0,4,239,255,255,255,
+211,0,0,0,1,124,239,235,96,0,0,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,
+15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,168,136,136,
+143,255,64,15,255,255,255,255,255,255,64,15,255,255,255,255,255,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,
+15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,
+15,255,64,15,255,64,0,0,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,
+15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,0,0,0,0,79,
+255,0,0,0,0,4,255,240,0,0,0,0,79,255,0,0,0,0,4,255,240,0,0,0,0,79,255,0,0,0,0,4,
+255,240,0,0,0,0,79,255,0,0,0,0,4,255,240,0,0,0,0,79,255,0,0,0,0,4,255,240,13,221,64,0,
+79,255,0,255,245,0,5,255,240,12,255,160,0,175,252,0,127,255,202,207,255,112,0,175,255,255,255,176,0,0,107,239,
+235,96,0,15,255,64,0,0,191,255,64,15,255,64,0,9,255,246,0,15,255,64,0,127,255,128,0,15,255,64,5,255,
+250,0,0,15,255,64,63,255,192,0,0,15,255,65,223,253,16,0,0,15,255,75,255,226,0,0,0,15,255,191,255,226,
+0,0,0,15,255,255,255,252,0,0,0,15,255,254,111,255,112,0,0,15,255,227,9,255,243,0,0,15,255,96,1,239,
+252,0,0,15,255,64,0,95,255,112,0,15,255,64,0,10,255,243,0,15,255,64,0,1,239,252,0,15,255,64,0,0,
+95,255,128,15,255,64,0,0,0,15,255,64,0,0,0,15,255,64,0,0,0,15,255,64,0,0,0,15,255,64,0,0,
+0,15,255,64,0,0,0,15,255,64,0,0,0,15,255,64,0,0,0,15,255,64,0,0,0,15,255,64,0,0,0,15,
+255,64,0,0,0,15,255,64,0,0,0,15,255,64,0,0,0,15,255,202,170,170,160,15,255,255,255,255,240,15,255,255,
+255,255,240,15,255,255,80,0,0,6,255,255,240,0,255,255,250,0,0,0,191,255,255,0,15,255,255,241,0,0,47,255,
+255,240,0,255,254,255,96,0,7,255,223,255,0,15,255,175,252,0,0,207,249,255,240,0,255,246,255,242,0,63,255,95,
+255,0,15,255,76,255,112,8,255,180,255,240,0,255,244,127,252,0,223,246,79,255,0,15,255,66,255,242,47,255,20,255,
+240,0,255,244,12,255,86,255,176,79,255,0,15,255,64,111,249,175,245,4,255,240,0,255,244,1,255,205,254,16,79,255,
+0,15,255,64,11,255,255,160,4,255,240,0,255,244,0,95,255,244,0,79,255,0,15,255,64,0,239,254,0,4,255,240,
+0,255,244,0,9,255,128,0,79,255,0,15,255,225,0,0,4,255,240,0,255,255,160,0,0,79,255,0,15,255,255,64,
+0,4,255,240,0,255,255,253,16,0,79,255,0,15,255,207,248,0,4,255,240,0,255,245,239,243,0,79,255,0,15,255,
+72,255,192,4,255,240,0,255,244,30,255,112,79,255,0,15,255,64,111,254,36,255,240,0,255,244,0,191,250,79,255,0,
+15,255,64,2,255,247,255,240,0,255,244,0,8,255,223,255,0,15,255,64,0,13,255,255,240,0,255,244,0,0,79,255,
+255,0,15,255,64,0,0,159,255,240,0,255,244,0,0,1,239,255,0,0,0,23,190,254,183,16,0,0,0,77,255,255,
+255,253,64,0,0,63,255,233,137,239,255,48,0,13,255,193,0,1,207,253,0,6,255,242,0,0,2,239,246,0,191,250,
+0,0,0,10,255,160,13,255,96,0,0,0,111,253,0,255,245,0,0,0,5,255,240,15,255,64,0,0,0,95,255,0,
+223,246,0,0,0,6,255,208,11,255,160,0,0,0,175,250,0,111,254,32,0,0,46,255,96,0,223,252,16,0,28,255,
+208,0,3,255,254,152,158,255,243,0,0,4,223,255,255,255,211,0,0,0,1,123,239,235,113,0,0,15,255,255,255,218,
+48,0,15,255,255,255,255,246,0,15,255,168,137,239,255,48,15,255,64,0,29,255,160,15,255,64,0,6,255,224,15,255,
+64,0,4,255,240,15,255,64,0,6,255,224,15,255,64,0,29,255,160,15,255,168,137,239,255,48,15,255,255,255,255,246,
+0,15,255,255,255,218,48,0,15,255,64,0,0,0,0,15,255,64,0,0,0,0,15,255,64,0,0,0,0,15,255,64,
+0,0,0,0,15,255,64,0,0,0,0,0,0,23,190,254,183,16,0,0,0,77,255,255,255,253,64,0,0,63,255,233,
+137,239,255,48,0,13,255,177,0,1,191,253,0,6,255,225,0,0,1,239,246,0,191,249,0,0,0,9,255,160,13,255,
+96,0,0,0,111,253,0,255,244,0,0,0,4,255,240,15,255,80,0,0,0,95,255,0,223,247,0,0,0,7,255,208,
+11,255,176,3,170,96,191,250,0,111,255,64,9,255,143,255,96,0,223,254,96,12,255,255,208,0,3,255,255,253,255,255,
+243,0,0,4,223,255,255,255,252,0,0,0,1,123,239,235,175,249,0,0,0,0,0,0,0,159,246,0,15,255,255,255,
+234,64,0,15,255,255,255,255,248,0,15,255,168,137,223,255,80,15,255,64,0,12,255,176,15,255,64,0,6,255,224,15,
+255,64,0,5,255,240,15,255,64,0,8,255,208,15,255,64,1,110,255,144,15,255,255,255,255,254,32,15,255,255,255,255,
+194,0,15,255,168,143,255,112,0,15,255,64,8,255,226,0,15,255,64,1,239,249,0,15,255,64,0,111,255,48,15,255,
+64,0,12,255,176,15,255,64,0,4,255,244,0,3,157,255,218,64,0,0,127,255,255,255,249,0,5,255,251,136,223,255,
+112,12,255,128,0,11,255,208,15,255,80,0,3,136,128,14,255,194,0,0,0,0,9,255,255,200,64,0,0,1,207,255,
+255,254,129,0,0,6,207,255,255,252,16,0,0,2,89,239,255,144,0,0,0,0,26,255,224,126,235,0,0,5,255,240,
+79,255,64,0,10,255,192,13,255,251,136,207,255,96,2,223,255,255,255,249,0,0,22,190,255,218,64,0,15,255,255,255,
+255,255,255,0,255,255,255,255,255,255,240,8,136,136,255,250,136,136,0,0,0,15,255,64,0,0,0,0,0,255,244,0,
+0,0,0,0,15,255,64,0,0,0,0,0,255,244,0,0,0,0,0,15,255,64,0,0,0,0,0,255,244,0,0,0,
+0,0,15,255,64,0,0,0,0,0,255,244,0,0,0,0,0,15,255,64,0,0,0,0,0,255,244,0,0,0,0,0,
+15,255,64,0,0,0,0,0,255,244,0,0,0,0,0,15,255,64,0,0,15,255,64,0,0,15,255,64,15,255,64,0,
+0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,
+0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,0,15,255,64,15,255,64,0,
+0,15,255,64,15,255,80,0,0,15,255,64,13,255,128,0,0,79,255,32,8,255,227,0,1,207,252,0,1,239,255,168,
+158,255,244,0,0,61,255,255,255,254,80,0,0,1,107,239,236,130,0,0,79,255,80,0,0,0,223,251,14,255,160,0,
+0,3,255,246,9,255,225,0,0,8,255,241,4,255,245,0,0,13,255,176,0,223,250,0,0,47,255,80,0,143,254,16,
+0,127,255,16,0,63,255,80,0,207,250,0,0,13,255,160,2,255,245,0,0,7,255,224,6,255,225,0,0,2,255,244,
+11,255,160,0,0,0,207,248,14,255,80,0,0,0,127,252,63,254,0,0,0,0,31,255,143,249,0,0,0,0,11,255,
+255,244,0,0,0,0,6,255,255,224,0,0,0,0,1,255,255,144,0,0,95,255,48,0,6,255,244,0,0,111,255,33,
+255,247,0,0,175,255,112,0,10,255,208,12,255,176,0,14,255,251,0,0,223,249,0,143,254,0,2,255,255,224,0,47,
+255,80,4,255,243,0,111,253,255,48,5,255,241,0,14,255,96,10,255,143,247,0,159,252,0,0,191,250,0,239,243,255,
+176,12,255,128,0,7,255,208,47,251,14,254,1,255,244,0,0,63,255,22,255,128,191,243,79,255,16,0,0,239,244,159,
+244,7,255,103,255,176,0,0,10,255,124,255,0,63,249,175,247,0,0,0,111,249,239,176,0,239,204,255,48,0,0,2,
+255,239,247,0,10,254,239,224,0,0,0,13,255,255,48,0,111,255,250,0,0,0,0,159,255,224,0,2,255,255,96,0,
+0,0,5,255,251,0,0,13,255,242,0,0,11,255,225,0,0,46,255,160,2,239,250,0,0,191,254,16,0,111,255,80,
+6,255,245,0,0,11,255,209,30,255,160,0,0,2,239,247,143,253,16,0,0,0,111,254,239,244,0,0,0,0,11,255,
+255,144,0,0,0,0,2,255,254,16,0,0,0,0,5,255,255,80,0,0,0,0,46,255,255,225,0,0,0,0,191,251,
+223,250,0,0,0,7,255,243,95,255,96,0,0,63,255,128,11,255,226,0,0,207,253,0,2,239,251,0,8,255,243,0,
+0,111,255,96,79,255,128,0,0,11,255,226,159,255,48,0,0,30,255,192,30,255,176,0,0,127,255,64,7,255,244,0,
+1,239,250,0,0,207,252,0,8,255,226,0,0,79,255,80,47,255,112,0,0,10,255,208,159,253,16,0,0,2,239,247,
+255,245,0,0,0,0,127,255,255,176,0,0,0,0,13,255,255,48,0,0,0,0,4,255,249,0,0,0,0,0,0,255,
+244,0,0,0,0,0,0,255,244,0,0,0,0,0,0,255,244,0,0,0,0,0,0,255,244,0,0,0,0,0,0,255,
+244,0,0,0,0,0,0,255,244,0,0,0,15,255,255,255,255,255,240,0,255,255,255,255,255,255,0,8,136,136,136,143,
+255,128,0,0,0,0,9,255,192,0,0,0,0,5,255,243,0,0,0,0,2,239,247,0,0,0,0,0,191,252,0,0,
+0,0,0,111,254,32,0,0,0,0,46,255,96,0,0,0,0,12,255,176,0,0,0,0,7,255,226,0,0,0,0,3,
+255,245,0,0,0,0,0,207,249,0,0,0,0,0,143,254,136,136,136,136,0,15,255,255,255,255,255,240,0,255,255,255,
+255,255,255,0,0,255,255,248,0,255,255,248,0,255,250,132,0,255,244,0,0,255,244,0,0,255,244,0,0,255,244,0,
+0,255,244,0,0,255,244,0,0,255,244,0,0,255,244,0,0,255,244,0,0,255,244,0,0,255,244,0,0,255,244,0,
+0,255,244,0,0,255,244,0,0,255,250,132,0,255,255,248,0,255,255,248,159,243,0,0,4,255,128,0,0,31,252,0,
+0,0,191,241,0,0,7,255,80,0,0,63,249,0,0,0,239,208,0,0,10,255,32,0,0,111,246,0,0,2,255,160,
+0,0,13,254,0,0,0,159,243,0,0,5,255,112,0,0,31,251,0,0,0,207,241,0,0,7,255,80,0,0,63,249,
+0,0,0,239,208,0,0,10,255,32,15,255,255,64,15,255,255,64,8,143,255,64,0,15,255,64,0,15,255,64,0,15,
+255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,
+255,64,0,15,255,64,0,15,255,64,0,15,255,64,8,143,255,64,15,255,255,64,15,255,255,64,0,0,17,16,0,0,
+0,79,254,16,0,0,11,255,247,0,0,4,254,111,225,0,0,207,128,223,112,0,79,242,6,254,16,12,250,0,14,248,
+1,102,32,0,70,80,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,136,136,136,136,136,255,255,255,255,255,255,255,255,255,
+255,1,223,225,0,0,63,247,0,0,6,254,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,4,174,254,199,16,0,8,255,255,255,253,32,4,255,252,137,255,250,0,55,152,0,7,255,224,0,0,0,2,175,
+255,0,1,123,223,255,255,240,4,239,254,185,159,255,0,207,249,0,4,255,240,15,255,96,0,175,255,0,223,254,152,207,
+255,240,6,255,255,255,143,255,0,5,207,251,68,255,240,15,255,64,0,0,0,0,15,255,64,0,0,0,0,15,255,64,
+0,0,0,0,15,255,64,0,0,0,0,15,255,69,223,233,16,0,15,255,143,255,255,209,0,15,255,253,139,255,248,0,
+15,255,209,0,159,254,0,15,255,112,0,63,255,48,15,255,80,0,15,255,64,15,255,80,0,15,255,64,15,255,112,0,
+63,255,48,15,255,209,0,159,254,0,15,255,253,139,255,248,0,15,255,143,255,255,193,0,15,255,53,223,233,16,0,0,
+2,157,255,199,16,0,4,239,255,255,253,32,2,239,253,137,239,251,0,143,253,16,3,255,241,13,255,112,0,5,48,0,
+255,245,0,0,0,0,15,255,80,0,0,0,0,223,247,0,0,84,32,8,255,209,0,63,255,32,46,255,216,158,255,160,
+0,78,255,255,255,193,0,0,41,223,252,113,0,0,0,0,0,15,255,64,0,0,0,0,15,255,64,0,0,0,0,15,
+255,64,0,0,0,0,15,255,64,0,6,207,233,31,255,64,0,159,255,255,175,255,64,4,255,253,139,255,255,64,10,255,
+209,0,159,255,64,13,255,112,0,63,255,64,15,255,80,0,15,255,64,15,255,80,0,15,255,64,13,255,112,0,63,255,
+64,10,255,209,0,159,255,64,4,255,253,139,255,255,64,0,159,255,255,143,255,64,0,6,223,231,15,255,64,0,2,157,
+254,181,0,0,4,239,255,255,249,0,2,239,252,138,255,246,0,159,251,0,7,255,208,13,255,184,136,143,255,32,255,255,
+255,255,255,244,15,255,255,255,255,255,64,223,246,0,0,0,0,9,255,192,0,41,117,0,47,255,216,158,255,192,0,95,
+255,255,255,210,0,0,41,223,252,129,0,0,0,5,119,64,0,28,255,252,0,10,255,255,144,0,239,248,1,0,15,255,
+64,0,255,255,255,248,15,255,255,255,128,136,255,250,132,0,15,255,64,0,0,255,244,0,0,15,255,64,0,0,255,244,
+0,0,15,255,64,0,0,255,244,0,0,15,255,64,0,0,255,244,0,0,15,255,64,0,0,4,190,252,84,255,240,0,
+111,255,255,249,255,240,3,255,254,152,239,255,240,9,255,225,0,30,255,240,13,255,128,0,8,255,240,15,255,80,0,5,
+255,240,15,255,80,0,5,255,240,14,255,112,0,7,255,240,10,255,209,0,29,255,240,4,255,253,152,223,255,240,0,143,
+255,255,247,255,240,0,5,206,252,68,255,240,0,3,32,0,8,255,208,5,255,234,136,191,255,112,0,175,255,255,255,250,
+0,0,5,173,255,218,64,0,15,255,64,0,0,0,0,15,255,64,0,0,0,0,15,255,64,0,0,0,0,15,255,64,
+0,0,0,0,15,255,68,207,235,48,0,15,255,143,255,255,226,0,15,255,252,139,255,250,0,15,255,160,0,159,254,0,
+15,255,80,0,95,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,
+79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,8,251,16,15,255,64,8,251,
+16,0,0,0,0,0,0,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,
+255,64,15,255,64,15,255,64,15,255,64,0,143,177,0,255,244,0,143,177,0,0,0,0,0,0,0,255,244,0,255,244,
+0,255,244,0,255,244,0,255,244,0,255,244,0,255,244,0,255,244,0,255,244,0,255,244,0,255,244,0,255,244,1,255,
+244,140,255,242,255,255,144,254,199,0,15,255,64,0,0,0,0,255,244,0,0,0,0,15,255,64,0,0,0,0,255,244,
+0,0,0,0,15,255,64,1,223,251,0,255,244,0,191,253,16,15,255,64,143,254,32,0,255,244,95,255,64,0,15,255,
+126,255,112,0,0,255,255,255,208,0,0,15,255,255,255,80,0,0,255,254,191,254,32,0,15,255,97,223,252,0,0,255,
+244,4,255,248,0,15,255,64,8,255,244,0,255,244,0,12,255,225,15,255,64,15,255,64,15,255,64,15,255,64,15,255,
+64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,255,64,15,
+255,64,15,255,68,207,214,1,157,253,112,0,15,255,143,255,255,76,255,255,248,0,15,255,234,142,255,239,168,239,255,16,
+15,255,144,3,255,248,0,63,255,64,15,255,80,0,255,244,0,15,255,64,15,255,64,0,255,244,0,15,255,64,15,255,
+64,0,255,244,0,15,255,64,15,255,64,0,255,244,0,15,255,64,15,255,64,0,255,244,0,15,255,64,15,255,64,0,
+255,244,0,15,255,64,15,255,64,0,255,244,0,15,255,64,15,255,64,0,255,244,0,15,255,64,15,255,67,191,235,48,
+0,15,255,127,255,255,226,0,15,255,236,139,255,250,0,15,255,160,0,159,254,0,15,255,80,0,95,255,0,15,255,64,
+0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,
+15,255,64,0,79,255,0,15,255,64,0,79,255,0,0,2,141,255,216,32,0,0,78,255,255,255,228,0,2,239,254,136,
+239,254,32,8,255,225,0,30,255,128,13,255,128,0,8,255,208,15,255,80,0,5,255,240,15,255,80,0,5,255,240,13,
+255,128,0,8,255,208,8,255,225,0,30,255,128,2,239,254,136,239,254,32,0,78,255,255,255,228,0,0,2,141,255,216,
+32,0,15,255,68,207,233,16,0,15,255,143,255,255,209,0,15,255,253,139,255,248,0,15,255,209,0,159,254,0,15,255,
+112,0,63,255,48,15,255,80,0,15,255,64,15,255,80,0,15,255,64,15,255,112,0,63,255,32,15,255,209,0,159,254,
+0,15,255,253,139,255,248,0,15,255,175,255,255,193,0,15,255,70,223,216,16,0,15,255,64,0,0,0,0,15,255,64,
+0,0,0,0,15,255,64,0,0,0,0,15,255,64,0,0,0,0,0,4,190,252,68,255,240,0,127,255,255,247,255,240,
+3,255,254,152,223,255,240,10,255,225,0,29,255,240,13,255,128,0,7,255,240,15,255,80,0,5,255,240,15,255,80,0,
+5,255,240,13,255,128,0,7,255,240,9,255,225,0,30,255,240,3,255,254,153,239,255,240,0,127,255,255,248,255,240,0,
+4,190,252,68,255,240,0,0,0,0,4,255,240,0,0,0,0,4,255,240,0,0,0,0,4,255,240,0,0,0,0,4,
+255,240,0,0,0,0,0,255,244,142,240,15,255,175,255,0,255,255,200,128,15,255,176,0,0,255,245,0,0,15,255,64,
+0,0,255,244,0,0,15,255,64,0,0,255,244,0,0,15,255,64,0,0,255,244,0,0,15,255,64,0,0,0,41,223,
+253,145,0,4,255,255,255,254,32,12,255,233,141,255,160,15,255,80,1,168,96,12,255,180,16,0,0,4,239,255,253,148,
+0,0,39,190,255,255,144,0,0,0,57,255,242,42,205,16,1,255,244,30,255,216,141,255,225,4,255,255,255,255,80,0,
+41,223,253,146,0,0,255,244,0,0,255,244,0,0,255,244,0,143,255,255,248,143,255,255,248,72,255,250,132,0,255,244,
+0,0,255,244,0,0,255,244,0,0,255,244,0,0,255,244,0,0,255,245,0,0,239,252,132,0,143,255,249,0,7,223,
+233,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,64,
+0,79,255,0,15,255,64,0,79,255,0,15,255,64,0,79,255,0,15,255,80,0,95,255,0,14,255,176,0,207,255,0,
+10,255,253,173,239,255,0,2,239,255,254,111,255,0,0,59,239,179,79,255,0,127,254,0,0,10,255,162,255,244,0,1,
+255,245,11,255,144,0,95,254,0,111,253,0,10,255,128,1,239,243,0,239,243,0,10,255,128,79,252,0,0,79,253,9,
+255,112,0,0,223,242,223,241,0,0,8,255,143,251,0,0,0,47,254,255,80,0,0,0,207,255,225,0,0,0,6,255,
+249,0,0,143,253,0,4,255,224,0,63,255,51,255,241,0,143,255,48,6,255,224,14,255,80,11,255,247,0,175,249,0,
+175,248,0,239,255,160,13,255,80,5,255,192,79,250,254,2,255,241,0,31,255,7,254,79,242,95,251,0,0,191,243,191,
+177,255,104,255,112,0,7,255,126,247,12,249,191,242,0,0,47,252,255,32,127,222,253,0,0,0,223,255,208,3,255,255,
+128,0,0,9,255,249,0,14,255,244,0,0,0,79,255,64,0,159,254,0,0,46,255,80,0,191,250,0,127,253,16,95,
+254,16,0,223,247,13,255,96,0,4,255,230,255,192,0,0,9,255,255,243,0,0,0,30,255,248,0,0,0,3,255,255,
+160,0,0,0,207,253,255,80,0,0,127,251,79,253,16,0,46,255,48,191,249,0,11,255,160,3,255,243,5,255,226,0,
+9,255,192,127,254,0,0,10,255,178,255,244,0,1,239,245,11,255,144,0,95,254,0,95,254,0,11,255,128,0,239,244,
+1,255,242,0,8,255,144,111,251,0,0,47,254,11,255,80,0,0,191,244,255,224,0,0,6,255,191,248,0,0,0,30,
+255,255,32,0,0,0,159,255,192,0,0,0,4,255,246,0,0,0,0,95,254,16,0,0,24,125,255,128,0,0,5,255,
+255,209,0,0,0,126,253,145,0,0,0,15,255,255,255,255,240,0,255,255,255,255,255,0,8,136,136,159,255,160,0,0,
+0,11,255,193,0,0,0,8,255,226,0,0,0,5,255,245,0,0,0,3,239,249,0,0,0,1,223,252,0,0,0,0,
+175,254,32,0,0,0,127,255,184,136,136,0,15,255,255,255,255,240,0,255,255,255,255,255,0,0,0,58,222,112,0,3,
+255,255,128,0,11,255,250,64,0,14,255,128,0,0,15,255,80,0,0,15,255,64,0,0,15,255,64,0,0,31,255,64,
+0,1,159,255,32,0,15,255,247,0,0,15,255,112,0,0,8,239,249,0,0,0,63,255,32,0,0,15,255,64,0,0,
+15,255,64,0,0,15,255,64,0,0,14,255,112,0,0,11,255,249,64,0,4,255,255,128,0,0,74,223,112,0,15,255,
+64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,
+64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,
+64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,64,0,15,255,
+64,0,15,255,64,7,253,164,0,0,8,255,255,96,0,4,158,255,224,0,0,4,255,243,0,0,0,255,244,0,0,0,
+255,244,0,0,0,255,244,0,0,0,255,245,0,0,0,207,251,16,0,0,78,255,240,0,0,5,255,240,0,0,95,254,
+144,0,0,223,247,0,0,0,255,244,0,0,0,255,244,0,0,0,255,244,0,0,3,255,243,0,4,158,255,241,0,8,
+255,255,112,0,7,253,181,0,0,0,1,103,80,0,3,50,0,2,223,255,194,1,255,192,0,159,255,255,232,207,250,0,
+14,255,49,191,255,255,48,0,170,144,0,109,253,80,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,114,2,116,0,0,3,255,224,239,243,0,0,28,249,9,252,16,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,74,239,236,113,0,0,143,255,255,255,210,0,79,255,200,159,255,
+160,3,121,128,0,127,254,0,0,0,0,42,255,240,0,23,189,255,255,255,0,78,255,235,153,255,240,12,255,144,0,79,
+255,0,255,246,0,10,255,240,13,255,233,140,255,255,0,111,255,255,248,255,240,0,92,255,180,79,255,0,0,4,114,0,
+71,32,0,0,63,254,3,255,224,0,0,28,249,1,207,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+2,141,255,216,32,0,0,78,255,255,255,228,0,2,239,254,136,239,254,32,8,255,225,0,30,255,128,13,255,128,0,8,
+255,208,15,255,80,0,5,255,240,15,255,80,0,5,255,240,13,255,128,0,8,255,208,8,255,225,0,30,255,128,2,239,
+254,136,239,254,32,0,78,255,255,255,228,0,0,2,141,255,216,32,0,0,0,39,64,2,116,0,0,0,0,14,255,48,
+239,243,0,0,0,0,159,193,9,252,16,0,0,0,0,0,0,0,0,0,0,0,0,5,255,255,128,0,0,0,0,0,
+175,255,254,0,0,0,0,0,30,255,255,245,0,0,0,0,5,255,219,255,160,0,0,0,0,175,249,127,255,16,0,0,
+0,14,255,82,255,247,0,0,0,5,255,241,13,255,192,0,0,0,159,252,0,143,255,48,0,0,14,255,112,3,255,249,
+0,0,4,255,242,0,13,255,224,0,0,159,255,255,255,255,255,80,0,14,255,255,255,255,255,251,0,4,255,249,136,136,
+141,255,242,0,159,253,0,0,0,111,255,112,14,255,128,0,0,1,255,253,4,255,243,0,0,0,11,255,244,0,0,4,
+114,2,116,0,0,0,0,3,255,224,239,243,0,0,0,0,28,249,9,252,16,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,1,123,239,235,113,0,0,0,4,223,255,255,255,212,0,0,3,255,254,152,158,255,243,
+0,0,223,252,16,0,28,255,208,0,111,255,32,0,0,46,255,96,11,255,160,0,0,0,175,250,0,223,246,0,0,0,
+6,255,208,15,255,80,0,0,0,95,255,0,255,244,0,0,0,5,255,240,13,255,96,0,0,0,111,253,0,191,250,0,
+0,0,10,255,160,6,255,226,0,0,2,239,246,0,13,255,193,0,1,207,253,0,0,63,255,233,137,239,255,48,0,0,
+77,255,255,255,253,48,0,0,0,23,190,254,183,16,0,0,
+};
+static const Face button={buttonGlyph,buttonAlpha};
+static const Glyph valueGlyph[]={
+{0,7,1,0,0,7},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{4,29,21,0,-21,29},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{309,10,9,0,-3,10},
+{354,14,11,0,-11,14},
+{431,10,5,0,-5,10},
+{0,0,0,0,0,0},
+{456,20,21,0,-21,20},
+{666,13,21,0,-21,12},
+{803,18,21,0,-21,18},
+{992,19,21,0,-21,19},
+{1192,20,21,0,-21,20},
+{1402,18,21,0,-21,18},
+{1591,19,21,0,-21,19},
+{1791,17,21,0,-21,17},
+{1970,19,21,0,-21,19},
+{2170,19,21,0,-21,19},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{2370,22,21,0,-21,22},
+{2601,19,21,0,-21,19},
+{2801,21,21,0,-21,21},
+{3022,21,21,0,-21,21},
+{3243,18,21,0,-21,18},
+{3432,17,21,0,-21,17},
+{3611,22,21,0,-21,22},
+{3842,22,21,0,-21,22},
+{4073,8,21,0,-21,8},
+{4157,17,21,0,-21,17},
+{4336,21,21,0,-21,21},
+{4557,16,21,0,-21,16},
+{4725,27,21,0,-21,27},
+{5009,22,21,0,-21,22},
+{5240,22,21,0,-21,22},
+{5471,19,21,0,-21,19},
+{5671,23,23,0,-21,23},
+{5936,19,21,0,-21,19},
+{6136,19,21,0,-21,19},
+{6336,19,21,0,-21,19},
+{6536,21,21,0,-21,21},
+{6757,22,21,0,-21,22},
+{6988,30,21,0,-21,30},
+{7303,21,21,0,-21,21},
+{7524,21,21,0,-21,21},
+{7745,19,21,0,-21,19},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+};
+static const uint8_t valueAlpha[]={
+0,0,0,0,0,0,25,239,233,32,0,0,0,0,143,244,0,0,0,0,45,255,255,253,32,0,0,0,63,248,0,0,
+0,0,9,255,253,255,249,0,0,0,29,252,0,0,0,0,0,239,244,4,255,224,0,0,9,255,48,0,0,0,0,15,
+254,0,15,255,0,0,4,255,112,0,0,0,0,0,255,224,0,255,240,0,1,239,176,0,0,0,0,0,13,255,96,111,
+253,0,0,175,226,0,0,0,0,0,0,143,255,255,255,128,0,111,246,0,0,0,0,0,0,1,207,255,255,193,0,46,
+250,0,0,0,0,0,0,0,1,123,219,113,0,11,254,16,0,0,0,0,0,0,0,0,0,0,0,7,255,80,0,39,
+135,32,0,0,0,0,0,0,0,3,255,144,0,127,255,255,112,0,0,0,0,0,0,0,207,209,0,79,255,255,255,80,
+0,0,0,0,0,0,143,243,0,11,255,112,127,251,0,0,0,0,0,0,79,248,0,0,239,241,0,255,224,0,0,0,
+0,0,29,252,0,0,15,255,0,14,255,0,0,0,0,0,9,255,48,0,0,255,240,0,255,240,0,0,0,0,5,255,
+112,0,0,13,255,80,95,253,0,0,0,0,1,239,176,0,0,0,143,255,223,255,128,0,0,0,0,175,226,0,0,0,
+1,223,255,255,209,0,0,0,0,111,245,0,0,0,0,1,158,254,145,0,0,0,47,255,241,0,0,79,255,176,0,0,
+111,255,112,0,0,143,255,32,0,0,175,253,0,0,0,207,249,0,0,0,239,244,0,0,2,255,241,0,0,4,255,176,
+0,0,0,85,85,85,85,85,0,0,255,255,255,255,255,0,0,255,255,255,255,255,0,0,255,255,255,255,255,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,61,230,0,0,0,207,255,32,0,0,255,255,64,0,0,207,
+255,32,0,0,61,230,0,0,0,0,2,140,239,236,130,0,0,0,0,0,111,255,255,255,255,96,0,0,0,8,255,255,
+255,255,255,248,0,0,0,79,255,254,117,126,255,255,64,0,0,207,255,209,0,1,223,255,192,0,3,255,255,64,0,0,
+79,255,243,0,8,255,253,0,0,0,13,255,248,0,11,255,249,0,0,0,9,255,251,0,13,255,246,0,0,0,7,255,
+253,0,15,255,245,0,0,0,5,255,254,0,15,255,245,0,0,0,5,255,255,0,15,255,245,0,0,0,5,255,254,0,
+14,255,246,0,0,0,6,255,253,0,11,255,249,0,0,0,9,255,251,0,8,255,253,0,0,0,13,255,248,0,4,255,
+255,64,0,0,79,255,244,0,0,207,255,209,0,1,223,255,208,0,0,79,255,253,117,126,255,255,80,0,0,8,255,255,
+255,255,255,248,0,0,0,0,127,255,255,255,255,112,0,0,0,0,2,140,239,236,130,0,0,0,0,0,61,255,255,80,
+0,0,127,255,255,245,0,2,207,255,255,255,80,0,239,255,239,255,245,0,15,255,178,255,255,80,0,255,112,15,255,245,
+0,12,48,0,255,255,80,0,0,0,15,255,245,0,0,0,0,255,255,80,0,0,0,15,255,245,0,0,0,0,255,255,
+80,0,0,0,15,255,245,0,0,0,0,255,255,80,0,0,0,15,255,245,0,0,0,0,255,255,80,0,0,0,15,255,
+245,0,0,0,0,255,255,80,0,0,0,15,255,245,0,0,0,0,255,255,80,0,0,0,15,255,245,0,0,0,0,255,
+255,80,0,0,0,2,140,239,236,130,0,0,0,0,143,255,255,255,255,144,0,0,9,255,255,255,255,255,250,0,0,79,
+255,253,117,125,255,255,80,0,175,255,209,0,1,223,255,176,0,239,255,112,0,0,127,255,224,0,154,170,48,0,0,95,
+255,240,0,0,0,0,0,0,143,255,208,0,0,0,0,0,1,239,255,128,0,0,0,0,0,11,255,254,32,0,0,0,
+0,0,175,255,246,0,0,0,0,0,27,255,255,144,0,0,0,0,1,207,255,250,0,0,0,0,0,45,255,255,144,0,
+0,0,0,2,223,255,249,0,0,0,0,0,62,255,255,128,0,0,0,0,4,239,255,248,0,0,0,0,0,95,255,255,
+197,85,85,85,80,0,255,255,255,255,255,255,255,240,0,255,255,255,255,255,255,255,240,0,255,255,255,255,255,255,255,240,
+0,0,40,206,255,218,80,0,0,0,0,159,255,255,255,255,212,0,0,0,191,255,255,255,255,255,244,0,0,127,255,253,
+117,106,255,255,208,0,13,255,251,0,0,6,255,255,48,0,153,153,48,0,0,15,255,244,0,0,0,0,0,0,4,255,
+255,32,0,0,0,0,0,22,239,255,160,0,0,0,0,127,255,255,255,144,0,0,0,0,7,255,255,252,64,0,0,0,
+0,0,127,255,255,255,178,0,0,0,0,2,85,106,255,255,209,0,0,0,0,0,0,3,239,255,144,0,0,0,0,0,
+0,8,255,253,0,3,51,49,0,0,0,95,255,240,0,239,255,96,0,0,7,255,254,0,11,255,253,32,0,2,239,255,
+160,0,95,255,254,133,89,239,255,243,0,0,159,255,255,255,255,255,247,0,0,0,126,255,255,255,255,229,0,0,0,0,
+23,190,255,219,97,0,0,0,0,0,0,0,9,255,255,245,0,0,0,0,0,0,79,255,255,245,0,0,0,0,0,0,
+223,255,255,245,0,0,0,0,0,8,255,255,255,245,0,0,0,0,0,47,255,255,255,245,0,0,0,0,0,191,255,143,
+255,245,0,0,0,0,6,255,253,31,255,245,0,0,0,0,30,255,244,15,255,245,0,0,0,0,175,255,144,15,255,245,
+0,0,0,4,255,254,16,15,255,245,0,0,0,29,255,245,0,15,255,245,0,0,0,143,255,160,0,15,255,245,0,0,
+3,255,254,32,0,15,255,245,0,0,12,255,250,85,85,95,255,248,85,0,15,255,255,255,255,255,255,255,255,0,15,255,
+255,255,255,255,255,255,255,0,15,255,255,255,255,255,255,255,255,0,0,0,0,0,0,15,255,245,0,0,0,0,0,0,
+0,15,255,245,0,0,0,0,0,0,0,15,255,245,0,0,0,0,0,0,0,15,255,245,0,0,0,159,255,255,255,255,
+255,242,0,0,175,255,255,255,255,255,242,0,0,207,255,255,255,255,255,242,0,0,223,255,101,85,85,85,81,0,0,255,
+255,0,0,0,0,0,0,1,255,253,0,0,0,0,0,0,2,255,252,0,53,66,0,0,0,4,255,250,93,255,255,179,
+0,0,5,255,253,255,255,255,255,80,0,7,255,255,255,255,255,255,242,0,6,239,255,130,2,175,255,250,0,0,1,67,
+0,0,10,255,255,16,0,0,0,0,0,3,255,255,48,0,0,0,0,0,0,255,255,80,2,34,33,0,0,1,255,255,
+64,14,255,246,0,0,5,255,255,16,11,255,253,16,0,29,255,252,0,5,255,255,215,87,223,255,244,0,0,159,255,255,
+255,255,255,128,0,0,8,255,255,255,255,247,0,0,0,0,40,206,254,200,32,0,0,0,0,1,123,239,236,130,0,0,
+0,0,4,239,255,255,255,249,0,0,0,5,255,255,255,255,255,251,0,0,2,239,255,215,87,207,255,246,0,0,175,255,
+193,0,0,191,255,208,0,47,255,243,0,0,2,119,119,0,6,255,252,0,3,84,32,0,0,0,175,255,128,110,255,255,
+179,0,0,13,255,246,175,255,255,255,245,0,0,239,255,191,255,255,255,255,242,0,15,255,255,249,32,58,255,255,160,0,
+255,255,248,0,0,11,255,255,16,14,255,254,16,0,0,63,255,244,0,207,255,192,0,0,0,255,255,64,10,255,252,0,
+0,0,31,255,244,0,95,255,242,0,0,5,255,255,16,1,239,255,177,0,2,239,255,176,0,6,255,255,215,88,239,255,
+244,0,0,10,255,255,255,255,255,247,0,0,0,8,255,255,255,255,230,0,0,0,0,2,140,239,236,113,0,0,0,15,
+255,255,255,255,255,255,255,0,255,255,255,255,255,255,255,240,15,255,255,255,255,255,255,255,0,85,85,85,85,85,223,255,
+208,0,0,0,0,0,63,255,246,0,0,0,0,0,10,255,253,0,0,0,0,0,3,255,255,96,0,0,0,0,0,191,
+255,208,0,0,0,0,0,63,255,246,0,0,0,0,0,11,255,253,0,0,0,0,0,3,255,255,80,0,0,0,0,0,
+191,255,208,0,0,0,0,0,79,255,245,0,0,0,0,0,11,255,252,0,0,0,0,0,4,255,255,80,0,0,0,0,
+0,191,255,192,0,0,0,0,0,79,255,245,0,0,0,0,0,12,255,252,0,0,0,0,0,4,255,255,80,0,0,0,
+0,0,207,255,192,0,0,0,0,0,79,255,244,0,0,0,0,0,0,0,22,189,255,219,97,0,0,0,0,94,255,255,
+255,255,229,0,0,0,95,255,255,255,255,255,245,0,0,30,255,255,149,89,255,255,225,0,4,255,255,96,0,6,255,255,
+64,0,79,255,240,0,0,15,255,244,0,1,255,255,48,0,3,255,255,16,0,9,255,253,81,21,223,255,144,0,0,9,
+255,255,255,255,255,144,0,0,0,5,239,255,255,254,80,0,0,0,27,255,255,255,255,255,161,0,0,12,255,255,149,89,
+255,255,192,0,7,255,254,48,0,3,239,255,96,0,207,255,128,0,0,8,255,252,0,15,255,245,0,0,0,95,255,240,
+0,239,255,112,0,0,7,255,254,0,11,255,254,32,0,2,239,255,176,0,95,255,254,149,88,239,255,245,0,0,143,255,
+255,255,255,255,248,0,0,0,110,255,255,255,255,230,0,0,0,0,23,190,255,235,113,0,0,0,0,0,22,190,255,217,
+64,0,0,0,0,77,255,255,255,255,177,0,0,0,95,255,255,255,255,255,209,0,0,46,255,255,149,106,255,255,176,0,
+8,255,255,48,0,5,255,255,64,0,223,255,128,0,0,10,255,250,0,15,255,245,0,0,0,127,255,224,0,239,255,112,
+0,0,9,255,255,32,12,255,253,16,0,2,239,255,244,0,127,255,252,64,21,239,255,255,64,1,239,255,255,255,255,191,
+255,244,0,3,239,255,255,255,210,255,255,64,0,2,175,255,255,145,47,255,242,0,0,0,20,84,16,5,255,254,0,1,
+34,33,0,0,0,159,255,176,0,175,255,192,0,0,30,255,246,0,6,255,255,80,0,10,255,254,16,0,13,255,255,149,
+108,255,255,96,0,0,62,255,255,255,255,255,144,0,0,0,61,255,255,255,255,128,0,0,0,0,6,190,254,200,32,0,
+0,0,0,0,0,8,255,255,245,0,0,0,0,0,0,0,13,255,255,250,0,0,0,0,0,0,0,63,255,255,255,16,
+0,0,0,0,0,0,143,255,239,255,96,0,0,0,0,0,0,223,255,127,255,176,0,0,0,0,0,4,255,253,31,255,
+242,0,0,0,0,0,9,255,249,13,255,247,0,0,0,0,0,14,255,246,9,255,252,0,0,0,0,0,79,255,242,4,
+255,255,32,0,0,0,0,159,255,208,1,255,255,112,0,0,0,0,239,255,128,0,191,255,208,0,0,0,4,255,255,64,
+0,111,255,243,0,0,0,9,255,255,85,85,111,255,248,0,0,0,14,255,255,255,255,255,255,253,0,0,0,95,255,255,
+255,255,255,255,255,48,0,0,175,255,255,255,255,255,255,255,144,0,1,239,255,160,0,0,0,207,255,224,0,5,255,255,
+80,0,0,0,127,255,244,0,10,255,255,16,0,0,0,47,255,249,0,30,255,251,0,0,0,0,12,255,254,0,95,255,
+246,0,0,0,0,7,255,255,80,0,255,255,255,255,254,200,32,0,0,15,255,255,255,255,255,255,128,0,0,255,255,255,
+255,255,255,255,112,0,15,255,248,85,86,175,255,254,0,0,255,255,80,0,0,127,255,243,0,15,255,245,0,0,1,255,
+255,64,0,255,255,80,0,0,31,255,243,0,15,255,245,0,0,8,255,252,0,0,255,255,133,85,107,255,254,48,0,15,
+255,255,255,255,255,233,16,0,0,255,255,255,255,255,254,181,0,0,15,255,255,255,255,255,255,249,0,0,255,255,80,0,
+3,175,255,245,0,15,255,245,0,0,0,191,255,176,0,255,255,80,0,0,6,255,254,0,15,255,245,0,0,0,111,255,
+240,0,255,255,80,0,0,12,255,253,0,15,255,248,85,85,125,255,255,128,0,255,255,255,255,255,255,255,209,0,15,255,
+255,255,255,255,255,194,0,0,255,255,255,255,255,218,80,0,0,0,0,0,40,206,255,218,97,0,0,0,0,1,159,255,
+255,255,255,230,0,0,0,2,223,255,255,255,255,255,248,0,0,0,207,255,253,117,105,239,255,246,0,0,143,255,248,0,
+0,2,223,255,225,0,31,255,250,0,0,0,3,255,255,96,6,255,255,16,0,0,0,11,255,250,0,175,255,176,0,0,
+0,0,17,17,16,13,255,247,0,0,0,0,0,0,0,0,239,255,80,0,0,0,0,0,0,0,15,255,245,0,0,0,
+0,0,0,0,0,255,255,80,0,0,0,0,0,0,0,13,255,247,0,0,0,0,0,0,0,0,175,255,160,0,0,0,
+0,17,17,16,6,255,255,16,0,0,0,11,255,251,0,31,255,249,0,0,0,2,255,255,96,0,143,255,248,0,0,2,
+223,255,225,0,1,207,255,253,117,105,239,255,245,0,0,2,223,255,255,255,255,255,247,0,0,0,1,159,255,255,255,255,
+212,0,0,0,0,0,40,206,255,218,80,0,0,0,0,255,255,255,255,253,183,16,0,0,0,15,255,255,255,255,255,255,
+129,0,0,0,255,255,255,255,255,255,255,193,0,0,15,255,248,85,86,157,255,255,192,0,0,255,255,80,0,0,8,255,
+255,128,0,15,255,245,0,0,0,9,255,255,16,0,255,255,80,0,0,0,30,255,246,0,15,255,245,0,0,0,0,175,
+255,160,0,255,255,80,0,0,0,7,255,253,0,15,255,245,0,0,0,0,95,255,224,0,255,255,80,0,0,0,5,255,
+255,0,15,255,245,0,0,0,0,95,255,224,0,255,255,80,0,0,0,7,255,253,0,15,255,245,0,0,0,0,175,255,
+160,0,255,255,80,0,0,0,30,255,246,0,15,255,245,0,0,0,9,255,254,16,0,255,255,80,0,0,8,255,255,128,
+0,15,255,248,85,86,158,255,255,192,0,0,255,255,255,255,255,255,255,193,0,0,15,255,255,255,255,255,254,128,0,0,
+0,255,255,255,255,253,166,16,0,0,0,0,255,255,255,255,255,255,255,0,0,255,255,255,255,255,255,255,0,0,255,255,
+255,255,255,255,255,0,0,255,255,133,85,85,85,85,0,0,255,255,80,0,0,0,0,0,0,255,255,80,0,0,0,0,
+0,0,255,255,80,0,0,0,0,0,0,255,255,80,0,0,0,0,0,0,255,255,133,85,85,85,82,0,0,255,255,255,
+255,255,255,248,0,0,255,255,255,255,255,255,248,0,0,255,255,255,255,255,255,248,0,0,255,255,80,0,0,0,0,0,
+0,255,255,80,0,0,0,0,0,0,255,255,80,0,0,0,0,0,0,255,255,80,0,0,0,0,0,0,255,255,80,0,
+0,0,0,0,0,255,255,133,85,85,85,85,0,0,255,255,255,255,255,255,255,0,0,255,255,255,255,255,255,255,0,0,
+255,255,255,255,255,255,255,0,0,255,255,255,255,255,255,255,0,15,255,255,255,255,255,255,240,0,255,255,255,255,255,255,
+255,0,15,255,248,85,85,85,85,80,0,255,255,80,0,0,0,0,0,15,255,245,0,0,0,0,0,0,255,255,80,0,
+0,0,0,0,15,255,245,0,0,0,0,0,0,255,255,80,0,0,0,0,0,15,255,248,85,85,85,85,0,0,255,255,
+255,255,255,255,240,0,15,255,255,255,255,255,255,0,0,255,255,255,255,255,255,240,0,15,255,245,0,0,0,0,0,0,
+255,255,80,0,0,0,0,0,15,255,245,0,0,0,0,0,0,255,255,80,0,0,0,0,0,15,255,245,0,0,0,0,
+0,0,255,255,80,0,0,0,0,0,15,255,245,0,0,0,0,0,0,255,255,80,0,0,0,0,0,0,0,0,39,190,
+255,218,97,0,0,0,0,0,8,255,255,255,255,254,96,0,0,0,1,207,255,255,255,255,255,249,0,0,0,12,255,255,
+215,86,158,255,255,112,0,0,127,255,248,0,0,2,223,255,242,0,1,239,255,144,0,0,0,63,255,248,0,6,255,255,
+16,0,0,0,8,153,151,0,10,255,250,0,0,0,0,0,0,0,0,13,255,247,0,0,0,0,0,0,0,0,14,255,
+245,0,0,4,85,85,85,85,0,15,255,245,0,0,13,255,255,255,255,0,14,255,245,0,0,13,255,255,255,255,0,13,
+255,247,0,0,13,255,255,255,255,0,10,255,250,0,0,0,0,5,255,254,0,6,255,255,16,0,0,0,8,255,252,0,
+1,239,255,144,0,0,0,30,255,247,0,0,143,255,248,0,0,1,191,255,225,0,0,12,255,255,215,86,142,255,255,112,
+0,0,1,207,255,255,255,255,255,249,0,0,0,0,25,255,255,255,255,254,96,0,0,0,0,0,40,190,255,219,97,0,
+0,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,
+255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,
+5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,133,85,85,
+85,88,255,255,0,0,255,255,255,255,255,255,255,255,255,0,0,255,255,255,255,255,255,255,255,255,0,0,255,255,255,255,
+255,255,255,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,
+0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,
+80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,255,80,0,0,0,5,255,255,0,0,255,
+255,80,0,0,0,5,255,255,0,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,
+80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,
+80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,255,255,80,0,0,0,
+0,0,95,255,240,0,0,0,0,0,5,255,255,0,0,0,0,0,0,95,255,240,0,0,0,0,0,5,255,255,0,0,
+0,0,0,0,95,255,240,0,0,0,0,0,5,255,255,0,0,0,0,0,0,95,255,240,0,0,0,0,0,5,255,255,
+0,0,0,0,0,0,95,255,240,0,0,0,0,0,5,255,255,0,0,0,0,0,0,95,255,240,0,0,0,0,0,5,
+255,255,0,0,0,0,0,0,95,255,240,0,170,170,48,0,5,255,255,0,15,255,245,0,0,95,255,240,0,239,255,96,
+0,6,255,254,0,12,255,252,0,0,207,255,176,0,111,255,251,102,191,255,246,0,0,207,255,255,255,255,252,0,0,1,
+207,255,255,255,252,32,0,0,0,90,223,254,181,0,0,0,0,255,255,80,0,0,0,175,255,249,0,15,255,245,0,0,
+0,143,255,251,0,0,255,255,80,0,0,111,255,252,16,0,15,255,245,0,0,79,255,253,32,0,0,255,255,80,0,62,
+255,254,48,0,0,15,255,245,0,45,255,255,64,0,0,0,255,255,80,12,255,255,96,0,0,0,15,255,245,9,255,255,
+128,0,0,0,0,255,255,85,255,255,160,0,0,0,0,15,255,247,239,255,247,0,0,0,0,0,255,255,239,255,255,226,
+0,0,0,0,15,255,255,255,255,255,192,0,0,0,0,255,255,255,151,255,255,112,0,0,0,15,255,255,160,12,255,255,
+48,0,0,0,255,255,193,0,63,255,252,0,0,0,15,255,245,0,0,127,255,248,0,0,0,255,255,80,0,0,207,255,
+243,0,0,15,255,245,0,0,3,255,255,209,0,0,255,255,80,0,0,8,255,255,128,0,15,255,245,0,0,0,12,255,
+255,64,0,255,255,80,0,0,0,63,255,253,16,0,255,255,80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,
+80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,
+80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,
+80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,
+80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,80,0,0,0,0,0,255,255,133,85,85,85,82,0,255,255,
+255,255,255,255,248,0,255,255,255,255,255,255,248,0,255,255,255,255,255,255,248,0,255,255,255,208,0,0,0,0,175,255,
+255,245,0,15,255,255,255,64,0,0,0,31,255,255,255,80,0,255,255,255,249,0,0,0,6,255,255,255,245,0,15,255,
+255,255,224,0,0,0,191,254,255,255,80,0,255,255,207,255,80,0,0,31,255,191,255,245,0,15,255,248,255,250,0,0,
+6,255,248,255,255,80,0,255,255,94,255,225,0,0,191,255,79,255,245,0,15,255,245,175,255,80,0,47,255,224,255,255,
+80,0,255,255,86,255,251,0,7,255,250,15,255,245,0,15,255,245,31,255,241,0,207,255,96,255,255,80,0,255,255,80,
+207,255,80,31,255,241,15,255,245,0,15,255,245,7,255,249,5,255,251,0,255,255,80,0,255,255,80,47,255,208,159,255,
+96,15,255,245,0,15,255,245,0,207,255,28,255,241,0,255,255,80,0,255,255,80,6,255,246,255,250,0,15,255,245,0,
+15,255,245,0,31,255,207,255,80,0,255,255,80,0,255,255,80,0,191,255,255,225,0,15,255,245,0,15,255,245,0,6,
+255,255,250,0,0,255,255,80,0,255,255,80,0,31,255,255,64,0,15,255,245,0,15,255,245,0,0,175,255,224,0,0,
+255,255,80,0,255,255,80,0,5,255,249,0,0,15,255,245,0,0,255,255,243,0,0,0,0,255,255,80,0,255,255,252,
+0,0,0,0,255,255,80,0,255,255,255,112,0,0,0,255,255,80,0,255,255,255,226,0,0,0,255,255,80,0,255,255,
+255,251,0,0,0,255,255,80,0,255,255,239,255,80,0,0,255,255,80,0,255,255,143,255,225,0,0,255,255,80,0,255,
+255,90,255,249,0,0,255,255,80,0,255,255,83,255,255,64,0,255,255,80,0,255,255,80,175,255,208,0,255,255,80,0,
+255,255,80,46,255,248,0,255,255,80,0,255,255,80,7,255,255,32,255,255,80,0,255,255,80,0,207,255,160,255,255,80,
+0,255,255,80,0,63,255,243,255,255,80,0,255,255,80,0,9,255,250,255,255,80,0,255,255,80,0,1,239,255,255,255,
+80,0,255,255,80,0,0,95,255,255,255,80,0,255,255,80,0,0,11,255,255,255,80,0,255,255,80,0,0,2,239,255,
+255,80,0,255,255,80,0,0,0,127,255,255,80,0,255,255,80,0,0,0,12,255,255,80,0,0,0,40,206,254,217,64,
+0,0,0,0,0,25,255,255,255,255,252,48,0,0,0,2,223,255,255,255,255,255,245,0,0,0,28,255,255,199,86,175,
+255,255,48,0,0,143,255,247,0,0,3,239,255,208,0,1,255,255,144,0,0,0,79,255,245,0,6,255,254,16,0,0,
+0,11,255,251,0,10,255,250,0,0,0,0,6,255,255,0,13,255,247,0,0,0,0,2,255,255,48,14,255,245,0,0,
+0,0,1,255,255,64,15,255,245,0,0,0,0,0,255,255,80,15,255,245,0,0,0,0,1,255,255,64,13,255,247,0,
+0,0,0,2,255,255,48,10,255,250,0,0,0,0,5,255,255,0,6,255,254,16,0,0,0,11,255,251,0,1,255,255,
+144,0,0,0,79,255,245,0,0,143,255,247,0,0,3,239,255,208,0,0,28,255,255,199,86,175,255,255,48,0,0,2,
+223,255,255,255,255,255,245,0,0,0,0,25,255,255,255,255,252,48,0,0,0,0,0,40,206,255,217,64,0,0,0,0,
+255,255,255,255,254,200,32,0,0,15,255,255,255,255,255,254,96,0,0,255,255,255,255,255,255,255,112,0,15,255,248,85,
+86,175,255,255,32,0,255,255,80,0,0,63,255,249,0,15,255,245,0,0,0,159,255,208,0,255,255,80,0,0,5,255,
+255,0,15,255,245,0,0,0,95,255,240,0,255,255,80,0,0,9,255,253,0,15,255,245,0,0,4,255,255,144,0,255,
+255,133,85,106,255,255,242,0,15,255,255,255,255,255,255,247,0,0,255,255,255,255,255,255,230,0,0,15,255,255,255,255,
+235,114,0,0,0,255,255,80,0,0,0,0,0,0,15,255,245,0,0,0,0,0,0,0,255,255,80,0,0,0,0,0,
+0,15,255,245,0,0,0,0,0,0,0,255,255,80,0,0,0,0,0,0,15,255,245,0,0,0,0,0,0,0,255,255,
+80,0,0,0,0,0,0,0,0,0,40,206,254,217,64,0,0,0,0,0,1,159,255,255,255,255,195,0,0,0,0,2,
+223,255,255,255,255,255,245,0,0,0,1,207,255,252,117,106,255,255,243,0,0,0,143,255,247,0,0,3,239,255,208,0,
+0,31,255,249,0,0,0,4,255,255,80,0,6,255,254,16,0,0,0,11,255,251,0,0,175,255,160,0,0,0,0,111,
+255,240,0,13,255,247,0,0,0,0,2,255,255,48,0,239,255,80,0,0,0,0,31,255,244,0,15,255,245,0,0,0,
+0,0,255,255,80,0,255,255,80,0,0,0,0,31,255,244,0,13,255,247,0,0,0,0,2,255,255,48,0,175,255,160,
+0,18,34,0,95,255,240,0,6,255,254,16,3,255,247,11,255,251,0,0,31,255,249,0,6,255,248,255,255,80,0,0,
+143,255,247,0,9,255,255,255,208,0,0,1,207,255,252,117,127,255,255,243,0,0,0,2,223,255,255,255,255,255,245,0,
+0,0,0,1,159,255,255,255,255,255,144,0,0,0,0,0,40,206,255,217,175,255,96,0,0,0,0,0,0,0,0,0,
+191,255,64,0,0,0,0,0,0,0,0,1,120,134,0,0,0,255,255,255,255,254,200,32,0,0,15,255,255,255,255,255,
+255,128,0,0,255,255,255,255,255,255,255,144,0,15,255,248,85,86,158,255,255,64,0,255,255,80,0,0,46,255,250,0,
+15,255,245,0,0,0,143,255,208,0,255,255,80,0,0,5,255,255,0,15,255,245,0,0,0,111,255,224,0,255,255,80,
+0,0,11,255,252,0,15,255,245,0,1,75,255,255,112,0,255,255,255,255,255,255,255,209,0,15,255,255,255,255,255,255,
+210,0,0,255,255,255,255,255,255,161,0,0,15,255,248,85,111,255,252,0,0,0,255,255,80,0,143,255,245,0,0,15,
+255,245,0,1,239,255,208,0,0,255,255,80,0,6,255,255,96,0,15,255,245,0,0,13,255,253,0,0,255,255,80,0,
+0,95,255,246,0,15,255,245,0,0,0,191,255,225,0,255,255,80,0,0,3,255,255,112,0,0,1,123,239,253,182,16,
+0,0,0,7,239,255,255,255,254,80,0,0,8,255,255,255,255,255,255,96,0,5,255,255,199,86,158,255,255,32,0,191,
+255,176,0,0,46,255,247,0,14,255,245,0,0,0,143,255,160,0,255,255,128,0,0,0,0,0,0,13,255,255,113,0,
+0,0,0,0,0,127,255,255,251,132,16,0,0,0,0,207,255,255,255,255,164,0,0,0,1,143,255,255,255,255,251,16,
+0,0,0,39,207,255,255,255,252,16,0,0,0,0,20,140,255,255,248,0,0,0,0,0,0,4,239,255,208,4,136,133,
+0,0,0,6,255,255,0,111,255,192,0,0,0,111,255,224,3,255,255,112,0,0,29,255,251,0,12,255,255,199,86,142,
+255,255,80,0,46,255,255,255,255,255,255,160,0,0,44,255,255,255,255,255,128,0,0,0,4,156,239,254,183,32,0,0,
+15,255,255,255,255,255,255,255,255,0,255,255,255,255,255,255,255,255,240,15,255,255,255,255,255,255,255,255,0,85,85,85,
+143,255,245,85,85,80,0,0,0,5,255,255,0,0,0,0,0,0,0,95,255,240,0,0,0,0,0,0,5,255,255,0,
+0,0,0,0,0,0,95,255,240,0,0,0,0,0,0,5,255,255,0,0,0,0,0,0,0,95,255,240,0,0,0,0,
+0,0,5,255,255,0,0,0,0,0,0,0,95,255,240,0,0,0,0,0,0,5,255,255,0,0,0,0,0,0,0,95,
+255,240,0,0,0,0,0,0,5,255,255,0,0,0,0,0,0,0,95,255,240,0,0,0,0,0,0,5,255,255,0,0,
+0,0,0,0,0,95,255,240,0,0,0,0,0,0,5,255,255,0,0,0,0,0,0,0,95,255,240,0,0,0,0,0,
+0,5,255,255,0,0,0,0,0,255,255,80,0,0,0,15,255,245,0,15,255,245,0,0,0,0,255,255,80,0,255,255,
+80,0,0,0,15,255,245,0,15,255,245,0,0,0,0,255,255,80,0,255,255,80,0,0,0,15,255,245,0,15,255,245,
+0,0,0,0,255,255,80,0,255,255,80,0,0,0,15,255,245,0,15,255,245,0,0,0,0,255,255,80,0,255,255,80,
+0,0,0,15,255,245,0,15,255,245,0,0,0,0,255,255,80,0,255,255,80,0,0,0,15,255,245,0,15,255,245,0,
+0,0,0,255,255,80,0,255,255,80,0,0,0,15,255,245,0,15,255,245,0,0,0,0,255,255,80,0,239,255,112,0,
+0,0,47,255,244,0,11,255,252,0,0,0,7,255,255,16,0,111,255,248,0,0,4,255,255,160,0,0,207,255,252,117,
+106,255,255,243,0,0,2,223,255,255,255,255,255,245,0,0,0,1,191,255,255,255,255,212,0,0,0,0,0,56,206,254,
+218,80,0,0,0,47,255,250,0,0,0,0,0,239,255,192,12,255,254,16,0,0,0,5,255,255,112,6,255,255,80,0,
+0,0,9,255,255,32,1,255,255,160,0,0,0,14,255,251,0,0,191,255,225,0,0,0,79,255,246,0,0,111,255,245,
+0,0,0,159,255,241,0,0,31,255,250,0,0,0,239,255,176,0,0,10,255,254,16,0,3,255,255,96,0,0,5,255,
+255,80,0,8,255,255,16,0,0,0,239,255,160,0,13,255,250,0,0,0,0,159,255,224,0,63,255,245,0,0,0,0,
+79,255,244,0,127,255,225,0,0,0,0,14,255,249,0,191,255,160,0,0,0,0,8,255,253,1,255,255,80,0,0,0,
+0,3,255,255,36,255,254,0,0,0,0,0,0,223,255,104,255,249,0,0,0,0,0,0,143,255,172,255,244,0,0,0,
+0,0,0,47,255,239,255,224,0,0,0,0,0,0,12,255,255,255,144,0,0,0,0,0,0,7,255,255,255,64,0,0,
+0,0,0,0,2,255,255,254,0,0,0,0,63,255,248,0,0,0,95,255,246,0,0,0,127,255,244,14,255,251,0,0,
+0,159,255,250,0,0,0,175,255,224,10,255,255,0,0,0,207,255,254,0,0,0,239,255,176,6,255,255,64,0,1,255,
+255,255,48,0,2,255,255,112,1,255,255,112,0,5,255,255,255,96,0,6,255,255,48,0,207,255,176,0,9,255,254,255,
+160,0,10,255,254,0,0,143,255,224,0,12,255,204,255,224,0,13,255,250,0,0,79,255,243,0,31,255,169,255,242,0,
+47,255,245,0,0,31,255,246,0,95,255,118,255,246,0,95,255,241,0,0,11,255,250,0,159,255,67,255,250,0,159,255,
+192,0,0,7,255,253,0,207,255,16,239,254,0,207,255,128,0,0,3,255,255,33,255,252,0,175,255,33,255,255,64,0,
+0,0,239,255,68,255,248,0,111,255,83,255,255,16,0,0,0,175,255,119,255,244,0,63,255,134,255,251,0,0,0,0,
+111,255,169,255,224,0,14,255,169,255,247,0,0,0,0,47,255,204,255,176,0,10,255,219,255,243,0,0,0,0,13,255,
+255,255,112,0,6,255,254,255,224,0,0,0,0,9,255,255,255,48,0,2,255,255,255,160,0,0,0,0,5,255,255,254,
+0,0,0,223,255,255,96,0,0,0,0,1,255,255,250,0,0,0,159,255,255,32,0,0,0,0,0,207,255,246,0,0,
+0,95,255,253,0,0,0,10,255,255,80,0,0,0,207,255,226,0,30,255,253,16,0,0,127,255,246,0,0,95,255,248,
+0,0,47,255,251,0,0,0,175,255,243,0,11,255,254,32,0,0,1,239,255,192,5,255,255,80,0,0,0,5,255,255,
+80,223,255,160,0,0,0,0,10,255,252,111,255,225,0,0,0,0,0,30,255,254,255,245,0,0,0,0,0,0,95,255,
+255,250,0,0,0,0,0,0,0,175,255,254,16,0,0,0,0,0,0,5,255,255,192,0,0,0,0,0,0,1,239,255,
+255,112,0,0,0,0,0,0,191,255,255,255,48,0,0,0,0,0,111,255,236,255,253,0,0,0,0,0,46,255,248,63,
+255,248,0,0,0,0,12,255,253,16,175,255,244,0,0,0,8,255,255,80,1,239,255,209,0,0,4,255,255,160,0,6,
+255,255,144,0,1,223,255,209,0,0,11,255,255,80,0,175,255,244,0,0,0,46,255,254,16,95,255,249,0,0,0,0,
+127,255,250,0,8,255,255,128,0,0,0,4,255,255,176,29,255,254,16,0,0,0,207,255,242,0,95,255,249,0,0,0,
+95,255,248,0,0,191,255,242,0,0,13,255,254,16,0,2,255,255,176,0,6,255,255,80,0,0,8,255,255,64,1,223,
+255,192,0,0,0,29,255,252,0,127,255,243,0,0,0,0,95,255,245,30,255,249,0,0,0,0,0,191,255,198,255,254,
+16,0,0,0,0,3,255,255,239,255,96,0,0,0,0,0,8,255,255,255,192,0,0,0,0,0,0,30,255,255,244,0,
+0,0,0,0,0,0,111,255,250,0,0,0,0,0,0,0,0,255,255,80,0,0,0,0,0,0,0,15,255,245,0,0,
+0,0,0,0,0,0,255,255,80,0,0,0,0,0,0,0,15,255,245,0,0,0,0,0,0,0,0,255,255,80,0,0,
+0,0,0,0,0,15,255,245,0,0,0,0,0,0,0,0,255,255,80,0,0,0,0,0,0,0,15,255,245,0,0,0,
+0,0,255,255,255,255,255,255,255,255,0,15,255,255,255,255,255,255,255,240,0,255,255,255,255,255,255,255,253,0,5,85,
+85,85,85,88,255,255,64,0,0,0,0,0,2,239,255,128,0,0,0,0,0,0,207,255,192,0,0,0,0,0,0,143,
+255,243,0,0,0,0,0,0,79,255,247,0,0,0,0,0,0,29,255,251,0,0,0,0,0,0,10,255,254,32,0,0,
+0,0,0,5,255,255,80,0,0,0,0,0,2,239,255,160,0,0,0,0,0,0,191,255,209,0,0,0,0,0,0,127,
+255,244,0,0,0,0,0,0,63,255,248,0,0,0,0,0,0,12,255,252,0,0,0,0,0,0,8,255,254,32,0,0,
+0,0,0,4,255,255,133,85,85,85,85,80,0,223,255,255,255,255,255,255,255,0,15,255,255,255,255,255,255,255,240,0,
+255,255,255,255,255,255,255,255,0,
+};
+static const Face value={valueGlyph,valueAlpha};
+static const Glyph numberGlyph[]={
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,26,24,0,-9,26},
+{312,36,28,0,-28,36},
+{816,26,13,0,-12,26},
+{0,0,0,0,0,0},
+{985,53,58,0,-57,53},
+{2522,34,57,0,-57,34},
+{3491,49,57,0,-57,49},
+{4888,50,58,0,-57,50},
+{6338,53,57,0,-57,53},
+{7849,49,57,0,-56,49},
+{9246,51,58,0,-57,51},
+{10725,45,57,0,-57,45},
+{12008,51,58,0,-57,51},
+{13487,51,58,0,-57,51},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+{0,0,0,0,0,0},
+};
+static const uint8_t numberAlpha[]={
+0,0,0,3,255,255,255,255,255,243,0,0,0,0,0,0,5,255,255,255,255,255,208,0,0,0,0,0,0,7,255,255,
+255,255,255,144,0,0,0,0,0,0,9,255,255,255,255,255,64,0,0,0,0,0,0,11,255,255,255,255,254,16,0,0,
+0,0,0,0,13,255,255,255,255,251,0,0,0,0,0,0,0,15,255,255,255,255,246,0,0,0,0,0,0,0,47,255,
+255,255,255,242,0,0,0,0,0,0,0,95,255,255,255,255,192,0,0,0,0,0,0,0,127,255,255,255,255,128,0,0,
+0,0,0,0,0,159,255,255,255,255,64,0,0,0,0,0,0,0,191,255,255,255,254,0,0,0,0,0,0,0,0,223,
+255,255,255,250,0,0,0,0,0,0,0,0,255,255,255,255,246,0,0,0,0,0,0,0,2,255,255,255,255,241,0,0,
+0,0,0,0,0,4,255,255,255,255,192,0,0,0,0,0,0,0,6,255,255,255,255,112,0,0,0,0,0,0,0,8,
+255,255,255,255,48,0,0,0,0,0,0,0,11,255,255,255,254,0,0,0,0,0,0,0,0,13,255,255,255,249,0,0,
+0,0,0,0,0,0,15,255,255,255,245,0,0,0,0,0,0,0,0,47,255,255,255,241,0,0,0,0,0,0,0,0,
+79,255,255,255,176,0,0,0,0,0,0,0,0,111,255,255,255,112,0,0,0,0,0,0,0,0,15,255,255,255,255,255,
+255,255,255,255,255,255,255,240,0,0,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,0,15,255,
+255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,
+0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,0,15,255,255,255,255,255,255,255,255,255,255,255,
+255,240,0,0,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,0,15,255,255,255,255,255,255,255,
+255,255,255,255,255,240,0,0,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,190,254,181,0,0,0,0,0,0,0,0,
+0,175,255,255,255,160,0,0,0,0,0,0,0,10,255,255,255,255,250,0,0,0,0,0,0,0,95,255,255,255,255,255,
+80,0,0,0,0,0,0,191,255,255,255,255,255,176,0,0,0,0,0,0,239,255,255,255,255,255,224,0,0,0,0,0,
+0,255,255,255,255,255,255,240,0,0,0,0,0,0,239,255,255,255,255,255,224,0,0,0,0,0,0,191,255,255,255,255,
+255,176,0,0,0,0,0,0,95,255,255,255,255,255,80,0,0,0,0,0,0,10,255,255,255,255,250,0,0,0,0,0,
+0,0,0,175,255,255,255,160,0,0,0,0,0,0,0,0,4,190,254,181,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,55,156,222,238,236,184,81,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,41,223,255,255,
+255,255,255,255,251,97,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,175,255,255,255,255,255,255,255,255,255,
+231,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,255,255,255,255,255,255,255,255,255,255,255,253,48,0,0,0,
+0,0,0,0,0,0,0,0,0,27,255,255,255,255,255,255,255,255,255,255,255,255,255,96,0,0,0,0,0,0,0,0,
+0,0,0,45,255,255,255,255,255,255,255,255,255,255,255,255,255,255,128,0,0,0,0,0,0,0,0,0,0,29,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,128,0,0,0,0,0,0,0,0,0,12,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,96,0,0,0,0,0,0,0,0,9,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,48,0,0,0,0,0,0,0,4,255,255,255,255,255,255,254,148,16,18,107,255,255,255,255,255,255,252,0,0,
+0,0,0,0,0,0,223,255,255,255,255,255,250,16,0,0,0,4,223,255,255,255,255,255,247,0,0,0,0,0,0,0,
+111,255,255,255,255,255,248,0,0,0,0,0,1,207,255,255,255,255,255,225,0,0,0,0,0,0,13,255,255,255,255,255,
+249,0,0,0,0,0,0,2,239,255,255,255,255,255,112,0,0,0,0,0,5,255,255,255,255,255,253,16,0,0,0,0,
+0,0,4,255,255,255,255,255,253,0,0,0,0,0,0,191,255,255,255,255,255,80,0,0,0,0,0,0,0,11,255,255,
+255,255,255,244,0,0,0,0,0,31,255,255,255,255,255,192,0,0,0,0,0,0,0,0,63,255,255,255,255,255,160,0,
+0,0,0,6,255,255,255,255,255,246,0,0,0,0,0,0,0,0,0,207,255,255,255,255,254,0,0,0,0,0,175,255,
+255,255,255,255,16,0,0,0,0,0,0,0,0,7,255,255,255,255,255,244,0,0,0,0,14,255,255,255,255,255,176,0,
+0,0,0,0,0,0,0,0,47,255,255,255,255,255,128,0,0,0,2,255,255,255,255,255,248,0,0,0,0,0,0,0,
+0,0,0,239,255,255,255,255,251,0,0,0,0,95,255,255,255,255,255,64,0,0,0,0,0,0,0,0,0,10,255,255,
+255,255,255,224,0,0,0,7,255,255,255,255,255,242,0,0,0,0,0,0,0,0,0,0,143,255,255,255,255,255,16,0,
+0,0,159,255,255,255,255,255,0,0,0,0,0,0,0,0,0,0,6,255,255,255,255,255,243,0,0,0,11,255,255,255,
+255,255,208,0,0,0,0,0,0,0,0,0,0,79,255,255,255,255,255,80,0,0,0,207,255,255,255,255,252,0,0,0,
+0,0,0,0,0,0,0,2,255,255,255,255,255,246,0,0,0,13,255,255,255,255,255,160,0,0,0,0,0,0,0,0,
+0,0,31,255,255,255,255,255,112,0,0,0,239,255,255,255,255,250,0,0,0,0,0,0,0,0,0,0,1,255,255,255,
+255,255,248,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,
+0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255,255,249,0,0,0,15,255,255,255,255,
+255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,255,255,255,255,255,250,0,0,0,0,
+0,0,0,0,0,0,1,255,255,255,255,255,249,0,0,0,14,255,255,255,255,255,160,0,0,0,0,0,0,0,0,0,
+0,31,255,255,255,255,255,128,0,0,0,223,255,255,255,255,251,0,0,0,0,0,0,0,0,0,0,2,255,255,255,255,
+255,247,0,0,0,12,255,255,255,255,255,208,0,0,0,0,0,0,0,0,0,0,79,255,255,255,255,255,96,0,0,0,
+191,255,255,255,255,255,0,0,0,0,0,0,0,0,0,0,5,255,255,255,255,255,245,0,0,0,9,255,255,255,255,255,
+242,0,0,0,0,0,0,0,0,0,0,143,255,255,255,255,255,48,0,0,0,127,255,255,255,255,255,64,0,0,0,0,
+0,0,0,0,0,10,255,255,255,255,255,241,0,0,0,5,255,255,255,255,255,247,0,0,0,0,0,0,0,0,0,0,
+239,255,255,255,255,254,0,0,0,0,47,255,255,255,255,255,176,0,0,0,0,0,0,0,0,0,47,255,255,255,255,255,
+176,0,0,0,0,239,255,255,255,255,255,16,0,0,0,0,0,0,0,0,7,255,255,255,255,255,248,0,0,0,0,10,
+255,255,255,255,255,246,0,0,0,0,0,0,0,0,0,207,255,255,255,255,255,64,0,0,0,0,111,255,255,255,255,255,
+192,0,0,0,0,0,0,0,0,63,255,255,255,255,255,241,0,0,0,0,1,255,255,255,255,255,255,64,0,0,0,0,
+0,0,0,10,255,255,255,255,255,251,0,0,0,0,0,11,255,255,255,255,255,253,0,0,0,0,0,0,0,4,255,255,
+255,255,255,255,80,0,0,0,0,0,95,255,255,255,255,255,249,0,0,0,0,0,0,2,239,255,255,255,255,255,225,0,
+0,0,0,0,0,223,255,255,255,255,255,247,0,0,0,0,0,1,207,255,255,255,255,255,248,0,0,0,0,0,0,7,
+255,255,255,255,255,255,250,16,0,0,0,4,223,255,255,255,255,255,254,16,0,0,0,0,0,0,13,255,255,255,255,255,
+255,254,148,16,18,107,255,255,255,255,255,255,255,128,0,0,0,0,0,0,0,79,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,209,0,0,0,0,0,0,0,0,159,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,244,0,0,0,0,0,0,0,0,1,207,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,248,0,0,0,0,
+0,0,0,0,0,2,223,255,255,255,255,255,255,255,255,255,255,255,255,255,255,250,0,0,0,0,0,0,0,0,0,0,
+2,223,255,255,255,255,255,255,255,255,255,255,255,255,255,250,0,0,0,0,0,0,0,0,0,0,0,2,207,255,255,255,
+255,255,255,255,255,255,255,255,255,248,0,0,0,0,0,0,0,0,0,0,0,0,0,143,255,255,255,255,255,255,255,255,
+255,255,255,212,0,0,0,0,0,0,0,0,0,0,0,0,0,0,59,255,255,255,255,255,255,255,255,255,254,129,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,3,158,255,255,255,255,255,255,255,199,16,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,4,122,206,239,254,219,150,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,8,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,3,207,255,255,255,255,255,255,144,0,0,0,0,0,0,
+0,0,127,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,43,255,255,255,255,255,255,255,255,144,0,0,0,0,
+0,0,5,239,255,255,255,255,255,255,255,255,144,0,0,0,0,0,1,175,255,255,255,255,255,255,255,255,255,144,0,0,
+0,0,0,77,255,255,255,255,255,255,255,255,255,255,144,0,0,0,0,8,255,255,255,255,255,255,255,255,255,255,255,144,
+0,0,0,2,207,255,255,255,255,255,255,255,255,255,255,255,144,0,0,0,8,255,255,255,255,255,255,255,255,255,255,255,
+255,144,0,0,0,8,255,255,255,255,255,254,127,255,255,255,255,255,144,0,0,0,8,255,255,255,255,255,194,15,255,255,
+255,255,255,144,0,0,0,8,255,255,255,255,248,0,15,255,255,255,255,255,144,0,0,0,8,255,255,255,253,48,0,15,
+255,255,255,255,255,144,0,0,0,8,255,255,255,145,0,0,15,255,255,255,255,255,144,0,0,0,8,255,255,229,0,0,
+0,15,255,255,255,255,255,144,0,0,0,8,255,251,32,0,0,0,15,255,255,255,255,255,144,0,0,0,8,255,96,0,
+0,0,0,15,255,255,255,255,255,144,0,0,0,8,195,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,3,0,
+0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,
+0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,
+0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,
+144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,
+255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,
+255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,
+15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,
+0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,
+0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,
+0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,
+0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,
+0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,
+255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,
+255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,
+255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,
+0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,
+0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,
+0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,
+0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,
+0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,
+144,0,0,0,0,0,0,0,0,0,0,4,122,205,239,254,220,167,65,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,3,158,255,255,255,255,255,255,255,234,80,0,0,0,0,0,0,0,0,0,0,0,0,0,76,255,255,255,255,255,
+255,255,255,255,255,213,0,0,0,0,0,0,0,0,0,0,0,1,175,255,255,255,255,255,255,255,255,255,255,255,252,32,
+0,0,0,0,0,0,0,0,0,3,223,255,255,255,255,255,255,255,255,255,255,255,255,254,80,0,0,0,0,0,0,0,
+0,3,239,255,255,255,255,255,255,255,255,255,255,255,255,255,255,96,0,0,0,0,0,0,0,2,239,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,255,80,0,0,0,0,0,0,1,223,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,48,0,0,0,0,0,0,143,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,252,0,0,0,0,
+0,0,47,255,255,255,255,255,255,233,65,0,20,158,255,255,255,255,255,255,246,0,0,0,0,0,9,255,255,255,255,255,
+255,178,0,0,0,0,43,255,255,255,255,255,255,208,0,0,0,0,1,239,255,255,255,255,255,160,0,0,0,0,0,10,
+255,255,255,255,255,255,48,0,0,0,0,95,255,255,255,255,255,225,0,0,0,0,0,0,13,255,255,255,255,255,248,0,
+0,0,0,8,255,255,255,255,255,246,0,0,0,0,0,0,0,95,255,255,255,255,255,176,0,0,0,0,191,255,255,255,
+255,255,16,0,0,0,0,0,0,0,239,255,255,255,255,253,0,0,0,0,13,255,255,255,255,255,192,0,0,0,0,0,
+0,0,11,255,255,255,255,255,224,0,0,0,0,239,255,255,255,255,250,0,0,0,0,0,0,0,0,175,255,255,255,255,
+255,0,0,0,0,11,187,187,187,187,187,112,0,0,0,0,0,0,0,10,255,255,255,255,255,240,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,191,255,255,255,255,253,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,14,255,255,255,255,255,176,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,255,255,255,
+255,255,247,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,175,255,255,255,255,255,48,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,63,255,255,255,255,255,208,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,12,255,255,255,255,255,246,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,255,255,
+255,255,255,253,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6,255,255,255,255,255,255,80,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,4,255,255,255,255,255,255,176,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,4,239,255,255,255,255,255,225,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,239,255,
+255,255,255,255,244,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,239,255,255,255,255,255,247,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,4,239,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,4,255,255,255,255,255,255,250,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,255,255,
+255,255,255,255,251,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,255,255,255,255,255,255,251,16,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,6,255,255,255,255,255,255,251,16,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,7,255,255,255,255,255,255,251,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7,255,255,
+255,255,255,255,251,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,255,255,255,255,255,255,250,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,9,255,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,10,255,255,255,255,255,255,248,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,10,255,255,
+255,255,255,255,248,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,27,255,255,255,255,255,255,248,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,27,255,255,255,255,255,255,248,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,28,255,255,255,255,255,255,247,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,28,255,255,
+255,255,255,255,247,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,45,255,255,255,255,255,255,247,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,45,255,255,255,255,255,255,247,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,45,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,0,0,14,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,0,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,255,0,0,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,240,0,0,0,0,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,0,0,15,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,0,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,0,0,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,240,0,0,0,0,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,0,
+0,15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,0,0,0,0,0,0,0,
+0,37,139,206,238,237,202,133,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,125,255,255,255,255,255,255,
+255,251,96,0,0,0,0,0,0,0,0,0,0,0,0,0,2,175,255,255,255,255,255,255,255,255,255,254,112,0,0,0,
+0,0,0,0,0,0,0,0,1,159,255,255,255,255,255,255,255,255,255,255,255,253,64,0,0,0,0,0,0,0,0,0,
+0,61,255,255,255,255,255,255,255,255,255,255,255,255,255,247,0,0,0,0,0,0,0,0,0,4,239,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,79,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,248,0,0,0,0,0,0,0,2,239,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,64,0,0,0,
+0,0,0,11,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,225,0,0,0,0,0,0,95,255,255,255,
+255,255,255,251,99,16,19,125,255,255,255,255,255,255,248,0,0,0,0,0,0,223,255,255,255,255,255,252,48,0,0,0,
+0,143,255,255,255,255,255,254,16,0,0,0,0,3,255,255,255,255,255,255,144,0,0,0,0,0,6,255,255,255,255,255,
+255,80,0,0,0,0,8,255,255,255,255,255,251,0,0,0,0,0,0,0,175,255,255,255,255,255,144,0,0,0,0,11,
+255,255,255,255,255,243,0,0,0,0,0,0,0,47,255,255,255,255,255,192,0,0,0,0,14,255,255,255,255,255,192,0,
+0,0,0,0,0,0,12,255,255,255,255,255,224,0,0,0,0,15,255,255,255,255,255,160,0,0,0,0,0,0,0,10,
+255,255,255,255,255,240,0,0,0,0,3,51,51,51,51,51,32,0,0,0,0,0,0,0,9,255,255,255,255,255,240,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,10,255,255,255,255,255,208,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,14,255,255,255,255,255,176,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,79,255,255,255,255,255,112,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,223,255,255,255,
+255,255,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,27,255,255,255,255,255,250,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,3,223,255,255,255,255,255,226,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,1,54,191,255,255,255,255,255,255,64,0,0,0,0,0,0,0,0,0,0,0,0,11,255,255,255,255,255,255,
+255,255,255,255,228,0,0,0,0,0,0,0,0,0,0,0,0,0,11,255,255,255,255,255,255,255,255,255,252,48,0,0,
+0,0,0,0,0,0,0,0,0,0,0,11,255,255,255,255,255,255,255,255,253,96,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,11,255,255,255,255,255,255,255,217,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11,255,255,
+255,255,255,255,255,184,65,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11,255,255,255,255,255,255,255,255,255,
+163,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11,255,255,255,255,255,255,255,255,255,255,178,0,0,0,0,0,
+0,0,0,0,0,0,0,0,11,255,255,255,255,255,255,255,255,255,255,254,80,0,0,0,0,0,0,0,0,0,0,0,
+0,11,255,255,255,255,255,255,255,255,255,255,255,245,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,19,107,
+255,255,255,255,255,255,255,48,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,41,255,255,255,255,255,255,
+192,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,95,255,255,255,255,255,246,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,6,255,255,255,255,255,252,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,191,255,255,255,255,255,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,95,
+255,255,255,255,255,80,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,255,255,255,255,255,112,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,187,187,187,187,187,
+183,0,0,0,0,0,0,0,0,0,31,255,255,255,255,255,144,0,0,0,239,255,255,255,255,251,0,0,0,0,0,0,
+0,0,0,79,255,255,255,255,255,128,0,0,0,223,255,255,255,255,255,32,0,0,0,0,0,0,0,0,175,255,255,255,
+255,255,112,0,0,0,175,255,255,255,255,255,160,0,0,0,0,0,0,0,4,255,255,255,255,255,255,64,0,0,0,111,
+255,255,255,255,255,249,0,0,0,0,0,0,0,78,255,255,255,255,255,255,16,0,0,0,47,255,255,255,255,255,255,196,
+0,0,0,0,0,24,255,255,255,255,255,255,251,0,0,0,0,10,255,255,255,255,255,255,255,199,66,0,18,89,239,255,
+255,255,255,255,255,245,0,0,0,0,3,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,192,0,
+0,0,0,0,159,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,48,0,0,0,0,0,28,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,246,0,0,0,0,0,0,2,223,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,128,0,0,0,0,0,0,0,45,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+248,0,0,0,0,0,0,0,0,1,191,255,255,255,255,255,255,255,255,255,255,255,255,255,254,80,0,0,0,0,0,0,
+0,0,0,6,239,255,255,255,255,255,255,255,255,255,255,255,255,178,0,0,0,0,0,0,0,0,0,0,0,24,239,255,
+255,255,255,255,255,255,255,255,255,180,0,0,0,0,0,0,0,0,0,0,0,0,0,22,191,255,255,255,255,255,255,255,
+253,130,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,71,172,222,255,254,203,133,32,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,13,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,8,255,255,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,2,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,191,255,
+255,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,111,255,255,255,255,255,255,255,
+255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,30,255,255,255,255,255,255,255,255,249,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,9,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,4,255,255,255,255,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,223,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,143,255,255,255,255,
+255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,47,255,255,255,255,255,255,255,255,255,255,
+144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11,255,255,255,255,255,255,255,255,255,255,249,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,5,255,255,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,
+0,0,0,1,239,255,255,255,255,245,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,159,255,
+255,255,255,251,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,79,255,255,255,255,255,32,255,
+255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,12,255,255,255,255,255,128,15,255,255,255,255,255,144,
+0,0,0,0,0,0,0,0,0,0,0,0,7,255,255,255,255,255,209,0,255,255,255,255,255,249,0,0,0,0,0,0,
+0,0,0,0,0,0,2,239,255,255,255,255,244,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,
+0,191,255,255,255,255,250,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,95,255,255,255,255,
+254,32,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,30,255,255,255,255,255,112,0,0,255,255,
+255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,9,255,255,255,255,255,192,0,0,15,255,255,255,255,255,144,0,
+0,0,0,0,0,0,0,0,0,3,255,255,255,255,255,243,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,
+0,0,0,0,207,255,255,255,255,249,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,127,255,
+255,255,255,254,16,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,46,255,255,255,255,255,96,0,
+0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,10,255,255,255,255,255,192,0,0,0,0,255,255,255,
+255,255,249,0,0,0,0,0,0,0,0,0,5,255,255,255,255,255,243,0,0,0,0,15,255,255,255,255,255,144,0,0,
+0,0,0,0,0,0,1,223,255,255,255,255,248,0,0,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,
+0,143,255,255,255,255,253,16,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,63,255,255,255,255,
+255,80,0,0,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,12,255,255,255,255,255,176,0,0,0,0,
+0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,7,255,255,255,255,255,242,0,0,0,0,0,0,255,255,255,255,
+255,249,0,0,0,0,0,0,0,2,239,255,255,255,255,247,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,
+0,0,0,0,175,255,255,255,255,253,0,0,0,0,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,95,255,
+255,255,255,255,64,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,29,255,255,255,255,255,160,0,
+0,0,0,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,7,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,240,0,0,0,143,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,0,0,0,8,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,
+0,0,143,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,0,8,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,0,143,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,0,8,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,240,0,0,0,143,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,0,0,0,8,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,15,255,
+255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255,255,249,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,15,255,255,
+255,255,255,144,0,0,0,0,0,0,0,0,1,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,96,0,
+0,0,0,0,0,63,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,246,0,0,0,0,0,0,4,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,96,0,0,0,0,0,0,111,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,246,0,0,0,0,0,0,7,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+96,0,0,0,0,0,0,143,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,246,0,0,0,0,0,0,10,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,96,0,0,0,0,0,0,191,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,246,0,0,0,0,0,0,13,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,96,0,0,0,0,0,0,239,255,255,255,255,160,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,15,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,255,255,255,255,255,112,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,63,255,255,255,255,246,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,5,255,255,255,255,255,80,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,111,255,255,255,255,243,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7,255,255,255,255,
+255,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,159,255,255,255,255,240,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,10,255,255,255,255,254,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,207,255,255,255,255,192,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,13,255,255,
+255,255,251,0,0,2,122,222,255,236,166,32,0,0,0,0,0,0,0,0,0,0,239,255,255,255,255,160,0,92,255,255,
+255,255,255,255,198,0,0,0,0,0,0,0,0,0,31,255,255,255,255,248,2,191,255,255,255,255,255,255,255,253,64,0,
+0,0,0,0,0,0,2,255,255,255,255,255,115,239,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,79,
+255,255,255,255,248,239,255,255,255,255,255,255,255,255,255,255,177,0,0,0,0,0,0,5,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,193,0,0,0,0,0,0,111,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,160,0,0,0,0,0,8,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,96,0,0,0,0,
+0,159,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,254,16,0,0,0,0,11,255,255,255,255,255,255,
+254,148,32,1,55,223,255,255,255,255,255,255,249,0,0,0,0,0,191,255,255,255,255,255,230,0,0,0,0,0,110,255,
+255,255,255,255,255,241,0,0,0,0,0,20,105,190,255,255,194,0,0,0,0,0,0,45,255,255,255,255,255,255,96,0,
+0,0,0,0,0,0,1,70,145,0,0,0,0,0,0,0,62,255,255,255,255,255,251,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,127,255,255,255,255,255,241,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,239,255,255,255,255,255,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,255,255,255,255,255,
+246,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,79,255,255,255,255,255,128,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,2,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,15,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,
+255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,255,255,255,255,255,128,0,0,0,68,
+68,68,68,68,67,0,0,0,0,0,0,0,0,4,255,255,255,255,255,246,0,0,0,15,255,255,255,255,255,160,0,0,
+0,0,0,0,0,0,127,255,255,255,255,255,64,0,0,0,223,255,255,255,255,253,0,0,0,0,0,0,0,0,13,255,
+255,255,255,255,241,0,0,0,11,255,255,255,255,255,243,0,0,0,0,0,0,0,6,255,255,255,255,255,251,0,0,0,
+0,143,255,255,255,255,255,192,0,0,0,0,0,0,2,239,255,255,255,255,255,96,0,0,0,3,255,255,255,255,255,255,
+160,0,0,0,0,0,2,223,255,255,255,255,255,225,0,0,0,0,12,255,255,255,255,255,255,195,0,0,0,0,5,239,
+255,255,255,255,255,248,0,0,0,0,0,95,255,255,255,255,255,255,251,82,0,2,108,255,255,255,255,255,255,254,16,0,
+0,0,0,0,191,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,80,0,0,0,0,0,2,239,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,3,239,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,176,0,0,0,0,0,0,0,4,239,255,255,255,255,255,255,255,255,255,255,255,255,255,255,160,0,
+0,0,0,0,0,0,0,3,223,255,255,255,255,255,255,255,255,255,255,255,255,255,128,0,0,0,0,0,0,0,0,0,
+1,159,255,255,255,255,255,255,255,255,255,255,255,253,64,0,0,0,0,0,0,0,0,0,0,0,58,255,255,255,255,255,
+255,255,255,255,255,231,16,0,0,0,0,0,0,0,0,0,0,0,0,2,141,255,255,255,255,255,255,255,251,97,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,2,105,189,239,255,237,184,81,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,38,155,222,255,237,185,98,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+22,207,255,255,255,255,255,255,252,113,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,126,255,255,255,255,255,255,
+255,255,255,231,0,0,0,0,0,0,0,0,0,0,0,0,0,3,223,255,255,255,255,255,255,255,255,255,255,253,64,0,
+0,0,0,0,0,0,0,0,0,0,6,255,255,255,255,255,255,255,255,255,255,255,255,255,112,0,0,0,0,0,0,0,
+0,0,0,8,255,255,255,255,255,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,8,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,5,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,96,0,0,0,0,0,0,0,2,239,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+32,0,0,0,0,0,0,0,207,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,251,0,0,0,0,0,0,
+0,111,255,255,255,255,255,255,232,65,0,37,175,255,255,255,255,255,255,244,0,0,0,0,0,0,30,255,255,255,255,255,
+255,145,0,0,0,0,44,255,255,255,255,255,255,176,0,0,0,0,0,7,255,255,255,255,255,255,96,0,0,0,0,0,
+11,255,255,255,255,255,255,32,0,0,0,0,0,239,255,255,255,255,255,112,0,0,0,0,0,0,29,255,255,255,255,255,
+246,0,0,0,0,0,95,255,255,255,255,255,176,0,0,0,0,0,0,0,95,255,255,255,255,255,160,0,0,0,0,11,
+255,255,255,255,255,243,0,0,0,0,0,0,0,0,239,255,255,255,255,253,0,0,0,0,1,255,255,255,255,255,250,0,
+0,0,0,0,0,0,0,4,85,85,85,85,85,80,0,0,0,0,111,255,255,255,255,255,64,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,10,255,255,255,255,255,224,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,223,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,255,
+255,255,255,255,96,0,0,0,22,156,239,254,219,132,0,0,0,0,0,0,0,0,0,4,255,255,255,255,255,243,0,0,
+3,175,255,255,255,255,255,254,129,0,0,0,0,0,0,0,0,127,255,255,255,255,255,0,0,26,255,255,255,255,255,255,
+255,255,230,0,0,0,0,0,0,0,9,255,255,255,255,255,208,0,61,255,255,255,255,255,255,255,255,255,251,16,0,0,
+0,0,0,0,191,255,255,255,255,252,0,78,255,255,255,255,255,255,255,255,255,255,253,32,0,0,0,0,0,12,255,255,
+255,255,255,160,62,255,255,255,255,255,255,255,255,255,255,255,253,32,0,0,0,0,0,223,255,255,255,255,250,29,255,255,
+255,255,255,255,255,255,255,255,255,255,252,0,0,0,0,0,14,255,255,255,255,255,152,255,255,255,255,255,255,255,255,255,
+255,255,255,255,248,0,0,0,0,0,255,255,255,255,255,253,255,255,255,255,255,255,255,255,255,255,255,255,255,255,242,0,
+0,0,0,15,255,255,255,255,255,255,255,255,253,115,0,3,125,255,255,255,255,255,255,255,160,0,0,0,0,255,255,255,
+255,255,255,255,255,230,0,0,0,0,6,239,255,255,255,255,255,255,32,0,0,0,15,255,255,255,255,255,255,255,210,0,
+0,0,0,0,3,239,255,255,255,255,255,248,0,0,0,0,239,255,255,255,255,255,255,226,0,0,0,0,0,0,3,255,
+255,255,255,255,255,192,0,0,0,14,255,255,255,255,255,255,246,0,0,0,0,0,0,0,7,255,255,255,255,255,255,16,
+0,0,0,223,255,255,255,255,255,252,0,0,0,0,0,0,0,0,14,255,255,255,255,255,244,0,0,0,12,255,255,255,
+255,255,255,96,0,0,0,0,0,0,0,0,143,255,255,255,255,255,112,0,0,0,175,255,255,255,255,255,241,0,0,0,
+0,0,0,0,0,4,255,255,255,255,255,248,0,0,0,8,255,255,255,255,255,254,0,0,0,0,0,0,0,0,0,31,
+255,255,255,255,255,144,0,0,0,111,255,255,255,255,255,192,0,0,0,0,0,0,0,0,0,255,255,255,255,255,249,0,
+0,0,3,255,255,255,255,255,252,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,14,255,255,255,
+255,255,224,0,0,0,0,0,0,0,0,2,255,255,255,255,255,247,0,0,0,0,191,255,255,255,255,255,16,0,0,0,
+0,0,0,0,0,79,255,255,255,255,255,96,0,0,0,6,255,255,255,255,255,246,0,0,0,0,0,0,0,0,9,255,
+255,255,255,255,243,0,0,0,0,47,255,255,255,255,255,192,0,0,0,0,0,0,0,1,239,255,255,255,255,254,0,0,
+0,0,0,191,255,255,255,255,255,80,0,0,0,0,0,0,0,143,255,255,255,255,255,176,0,0,0,0,5,255,255,255,
+255,255,254,32,0,0,0,0,0,0,79,255,255,255,255,255,245,0,0,0,0,0,12,255,255,255,255,255,253,32,0,0,
+0,0,0,62,255,255,255,255,255,254,16,0,0,0,0,0,95,255,255,255,255,255,254,80,0,0,0,0,127,255,255,255,
+255,255,255,112,0,0,0,0,0,0,191,255,255,255,255,255,255,198,32,1,55,223,255,255,255,255,255,255,209,0,0,0,
+0,0,0,2,239,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,244,0,0,0,0,0,0,0,5,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,248,0,0,0,0,0,0,0,0,7,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,250,0,0,0,0,0,0,0,0,0,7,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+250,0,0,0,0,0,0,0,0,0,0,5,239,255,255,255,255,255,255,255,255,255,255,255,255,248,0,0,0,0,0,0,
+0,0,0,0,0,2,207,255,255,255,255,255,255,255,255,255,255,255,212,0,0,0,0,0,0,0,0,0,0,0,0,0,
+93,255,255,255,255,255,255,255,255,255,254,113,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,174,255,255,255,255,
+255,255,255,198,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,122,206,255,254,219,133,16,0,0,0,
+0,0,0,0,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,240,0,0,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,
+15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,0,0,15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,240,0,0,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,0,15,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,240,0,0,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,143,255,255,255,255,255,176,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,30,255,255,255,255,255,243,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,8,255,255,255,255,255,251,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,239,255,255,255,255,255,48,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,143,255,255,255,255,255,160,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,30,255,255,255,255,255,243,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,255,255,255,255,255,
+250,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,239,255,255,255,255,255,48,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,143,255,255,255,255,255,160,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,255,255,
+255,255,255,242,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,9,255,255,255,255,255,250,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,2,255,255,255,255,255,255,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+159,255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,47,255,255,255,255,255,242,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,9,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,2,255,255,255,255,255,255,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,159,255,255,255,255,255,144,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,47,255,255,255,255,255,242,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,9,255,255,255,255,255,249,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,255,255,255,255,
+255,255,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,175,255,255,255,255,255,128,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,47,255,255,255,255,255,225,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,10,255,
+255,255,255,255,248,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,255,255,255,255,255,254,16,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,175,255,255,255,255,255,128,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,63,255,255,255,255,255,225,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,10,255,255,255,255,255,248,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,3,255,255,255,255,255,254,16,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,175,255,255,255,255,255,128,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,63,255,255,255,255,255,
+225,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11,255,255,255,255,255,247,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,3,255,255,255,255,255,254,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,191,255,255,
+255,255,255,112,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,79,255,255,255,255,255,225,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,11,255,255,255,255,255,247,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,
+255,255,255,255,255,254,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,191,255,255,255,255,255,112,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,79,255,255,255,255,255,208,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,12,255,255,255,255,255,246,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,255,255,255,255,255,253,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,207,255,255,255,255,255,96,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,79,255,255,255,255,255,208,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,12,255,255,255,255,
+255,246,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,255,255,255,255,255,253,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,207,255,255,255,255,255,80,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,95,255,
+255,255,255,255,208,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,12,255,255,255,255,255,245,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,21,138,206,255,254,220,151,48,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,22,191,255,255,255,255,255,255,255,233,48,0,0,0,0,0,0,0,0,0,0,0,0,
+0,1,126,255,255,255,255,255,255,255,255,255,255,196,0,0,0,0,0,0,0,0,0,0,0,0,5,239,255,255,255,255,
+255,255,255,255,255,255,255,250,32,0,0,0,0,0,0,0,0,0,0,9,255,255,255,255,255,255,255,255,255,255,255,255,
+255,254,64,0,0,0,0,0,0,0,0,0,27,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,80,0,0,0,
+0,0,0,0,0,11,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,80,0,0,0,0,0,0,0,8,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,254,32,0,0,0,0,0,0,3,255,255,255,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,251,0,0,0,0,0,0,0,191,255,255,255,255,255,255,232,49,0,37,175,255,255,255,
+255,255,255,245,0,0,0,0,0,0,47,255,255,255,255,255,255,145,0,0,0,0,60,255,255,255,255,255,255,176,0,0,
+0,0,0,7,255,255,255,255,255,255,112,0,0,0,0,0,28,255,255,255,255,255,255,16,0,0,0,0,0,191,255,255,
+255,255,255,160,0,0,0,0,0,0,46,255,255,255,255,255,245,0,0,0,0,0,13,255,255,255,255,255,242,0,0,0,
+0,0,0,0,143,255,255,255,255,255,112,0,0,0,0,0,255,255,255,255,255,253,0,0,0,0,0,0,0,4,255,255,
+255,255,255,249,0,0,0,0,0,15,255,255,255,255,255,160,0,0,0,0,0,0,0,31,255,255,255,255,255,144,0,0,
+0,0,0,239,255,255,255,255,249,0,0,0,0,0,0,0,0,255,255,255,255,255,248,0,0,0,0,0,12,255,255,255,
+255,255,160,0,0,0,0,0,0,0,31,255,255,255,255,255,96,0,0,0,0,0,159,255,255,255,255,253,0,0,0,0,
+0,0,0,4,255,255,255,255,255,243,0,0,0,0,0,5,255,255,255,255,255,243,0,0,0,0,0,0,0,159,255,255,
+255,255,254,0,0,0,0,0,0,14,255,255,255,255,255,192,0,0,0,0,0,0,63,255,255,255,255,255,128,0,0,0,
+0,0,0,127,255,255,255,255,255,128,0,0,0,0,0,45,255,255,255,255,255,226,0,0,0,0,0,0,0,223,255,255,
+255,255,255,161,0,0,0,0,77,255,255,255,255,255,247,0,0,0,0,0,0,0,3,239,255,255,255,255,255,233,65,1,
+38,191,255,255,255,255,255,251,0,0,0,0,0,0,0,0,4,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+252,16,0,0,0,0,0,0,0,0,4,239,255,255,255,255,255,255,255,255,255,255,255,255,255,250,16,0,0,0,0,0,
+0,0,0,0,1,159,255,255,255,255,255,255,255,255,255,255,255,255,213,0,0,0,0,0,0,0,0,0,0,0,0,23,
+191,255,255,255,255,255,255,255,255,255,250,80,0,0,0,0,0,0,0,0,0,0,0,0,4,140,255,255,255,255,255,255,
+255,255,255,255,183,32,0,0,0,0,0,0,0,0,0,0,0,93,255,255,255,255,255,255,255,255,255,255,255,255,255,163,
+0,0,0,0,0,0,0,0,0,2,191,255,255,255,255,255,255,255,255,255,255,255,255,255,255,248,0,0,0,0,0,0,
+0,0,4,239,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,251,16,0,0,0,0,0,0,4,239,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,251,0,0,0,0,0,0,2,239,255,255,255,255,255,255,165,32,0,19,
+124,255,255,255,255,255,255,249,0,0,0,0,0,0,191,255,255,255,255,255,249,16,0,0,0,0,4,207,255,255,255,255,
+255,245,0,0,0,0,0,95,255,255,255,255,255,228,0,0,0,0,0,0,0,175,255,255,255,255,255,209,0,0,0,0,
+13,255,255,255,255,255,244,0,0,0,0,0,0,0,0,175,255,255,255,255,255,112,0,0,0,4,255,255,255,255,255,248,
+0,0,0,0,0,0,0,0,1,239,255,255,255,255,253,0,0,0,0,143,255,255,255,255,255,16,0,0,0,0,0,0,
+0,0,7,255,255,255,255,255,242,0,0,0,11,255,255,255,255,255,192,0,0,0,0,0,0,0,0,0,63,255,255,255,
+255,255,96,0,0,0,239,255,255,255,255,250,0,0,0,0,0,0,0,0,0,1,255,255,255,255,255,248,0,0,0,15,
+255,255,255,255,255,144,0,0,0,0,0,0,0,0,0,15,255,255,255,255,255,144,0,0,0,255,255,255,255,255,251,0,
+0,0,0,0,0,0,0,0,2,255,255,255,255,255,249,0,0,0,14,255,255,255,255,255,225,0,0,0,0,0,0,0,
+0,0,111,255,255,255,255,255,128,0,0,0,207,255,255,255,255,255,96,0,0,0,0,0,0,0,0,12,255,255,255,255,
+255,246,0,0,0,9,255,255,255,255,255,254,32,0,0,0,0,0,0,0,8,255,255,255,255,255,255,48,0,0,0,79,
+255,255,255,255,255,253,32,0,0,0,0,0,0,7,255,255,255,255,255,255,208,0,0,0,0,223,255,255,255,255,255,254,
+113,0,0,0,0,0,43,255,255,255,255,255,255,247,0,0,0,0,5,255,255,255,255,255,255,255,233,82,0,1,54,191,
+255,255,255,255,255,255,254,16,0,0,0,0,11,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+80,0,0,0,0,0,29,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,
+62,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,160,0,0,0,0,0,0,0,61,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,144,0,0,0,0,0,0,0,0,27,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,254,96,0,0,0,0,0,0,0,0,0,6,239,255,255,255,255,255,255,255,255,255,255,255,255,250,32,0,0,
+0,0,0,0,0,0,0,0,1,125,255,255,255,255,255,255,255,255,255,255,255,180,0,0,0,0,0,0,0,0,0,0,
+0,0,0,5,174,255,255,255,255,255,255,255,255,199,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,105,
+189,239,255,237,202,133,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,38,155,222,255,237,201,99,0,
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,40,223,255,255,255,255,255,255,253,130,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,2,175,255,255,255,255,255,255,255,255,255,250,32,0,0,0,0,0,0,0,0,0,0,0,
+0,7,255,255,255,255,255,255,255,255,255,255,255,255,128,0,0,0,0,0,0,0,0,0,0,0,27,255,255,255,255,255,
+255,255,255,255,255,255,255,255,194,0,0,0,0,0,0,0,0,0,0,45,255,255,255,255,255,255,255,255,255,255,255,255,
+255,255,210,0,0,0,0,0,0,0,0,0,45,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,226,0,0,0,
+0,0,0,0,0,29,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,209,0,0,0,0,0,0,0,10,255,
+255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,160,0,0,0,0,0,0,4,255,255,255,255,255,255,255,181,
+32,1,56,239,255,255,255,255,255,255,80,0,0,0,0,0,0,223,255,255,255,255,255,253,48,0,0,0,1,159,255,255,
+255,255,255,253,16,0,0,0,0,0,95,255,255,255,255,255,251,16,0,0,0,0,0,111,255,255,255,255,255,247,0,0,
+0,0,0,11,255,255,255,255,255,252,16,0,0,0,0,0,0,111,255,255,255,255,255,208,0,0,0,0,1,255,255,255,
+255,255,255,48,0,0,0,0,0,0,0,191,255,255,255,255,255,80,0,0,0,0,111,255,255,255,255,255,144,0,0,0,
+0,0,0,0,2,255,255,255,255,255,251,0,0,0,0,9,255,255,255,255,255,243,0,0,0,0,0,0,0,0,11,255,
+255,255,255,255,241,0,0,0,0,191,255,255,255,255,253,0,0,0,0,0,0,0,0,0,127,255,255,255,255,255,80,0,
+0,0,13,255,255,255,255,255,176,0,0,0,0,0,0,0,0,4,255,255,255,255,255,249,0,0,0,0,239,255,255,255,
+255,249,0,0,0,0,0,0,0,0,0,63,255,255,255,255,255,192,0,0,0,15,255,255,255,255,255,144,0,0,0,0,
+0,0,0,0,3,255,255,255,255,255,255,0,0,0,0,255,255,255,255,255,251,0,0,0,0,0,0,0,0,0,79,255,
+255,255,255,255,242,0,0,0,14,255,255,255,255,255,208,0,0,0,0,0,0,0,0,7,255,255,255,255,255,255,64,0,
+0,0,207,255,255,255,255,255,32,0,0,0,0,0,0,0,0,207,255,255,255,255,255,246,0,0,0,10,255,255,255,255,
+255,248,0,0,0,0,0,0,0,0,63,255,255,255,255,255,255,112,0,0,0,127,255,255,255,255,255,242,0,0,0,0,
+0,0,0,12,255,255,255,255,255,255,248,0,0,0,3,255,255,255,255,255,255,192,0,0,0,0,0,0,8,255,255,255,
+255,255,255,255,144,0,0,0,14,255,255,255,255,255,255,160,0,0,0,0,0,7,255,255,255,255,255,255,255,249,0,0,
+0,0,143,255,255,255,255,255,255,195,0,0,0,0,42,255,255,255,255,255,255,255,255,144,0,0,0,2,255,255,255,255,
+255,255,255,250,82,0,20,158,255,255,255,255,255,255,255,255,249,0,0,0,0,8,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,207,255,255,255,255,255,144,0,0,0,0,29,255,255,255,255,255,255,255,255,255,255,255,255,255,243,255,255,
+255,255,255,248,0,0,0,0,0,63,255,255,255,255,255,255,255,255,255,255,255,255,247,31,255,255,255,255,255,112,0,0,
+0,0,0,111,255,255,255,255,255,255,255,255,255,255,255,251,1,255,255,255,255,255,246,0,0,0,0,0,0,111,255,255,
+255,255,255,255,255,255,255,255,251,16,63,255,255,255,255,255,80,0,0,0,0,0,0,78,255,255,255,255,255,255,255,255,
+255,249,0,4,255,255,255,255,255,243,0,0,0,0,0,0,0,26,255,255,255,255,255,255,255,255,229,0,0,111,255,255,
+255,255,255,16,0,0,0,0,0,0,0,3,175,255,255,255,255,255,253,113,0,0,9,255,255,255,255,255,208,0,0,0,
+0,0,0,0,0,0,21,156,239,254,219,132,0,0,0,0,207,255,255,255,255,250,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,0,0,0,0,31,255,255,255,255,255,112,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,5,255,255,255,255,255,244,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,175,255,255,255,
+255,254,0,0,0,0,3,119,119,119,119,119,115,0,0,0,0,0,0,0,0,47,255,255,255,255,255,160,0,0,0,0,
+79,255,255,255,255,255,160,0,0,0,0,0,0,0,9,255,255,255,255,255,245,0,0,0,0,1,255,255,255,255,255,254,
+16,0,0,0,0,0,0,3,255,255,255,255,255,254,0,0,0,0,0,12,255,255,255,255,255,249,0,0,0,0,0,0,
+1,223,255,255,255,255,255,128,0,0,0,0,0,127,255,255,255,255,255,246,0,0,0,0,0,1,207,255,255,255,255,255,
+242,0,0,0,0,0,2,255,255,255,255,255,255,248,16,0,0,0,4,223,255,255,255,255,255,249,0,0,0,0,0,0,
+9,255,255,255,255,255,255,254,132,16,18,107,255,255,255,255,255,255,254,16,0,0,0,0,0,0,47,255,255,255,255,255,
+255,255,255,255,255,255,255,255,255,255,255,255,96,0,0,0,0,0,0,0,127,255,255,255,255,255,255,255,255,255,255,255,
+255,255,255,255,255,176,0,0,0,0,0,0,0,0,191,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,209,0,
+0,0,0,0,0,0,0,1,223,255,255,255,255,255,255,255,255,255,255,255,255,255,255,226,0,0,0,0,0,0,0,0,
+0,2,223,255,255,255,255,255,255,255,255,255,255,255,255,255,227,0,0,0,0,0,0,0,0,0,0,1,191,255,255,255,
+255,255,255,255,255,255,255,255,255,194,0,0,0,0,0,0,0,0,0,0,0,0,127,255,255,255,255,255,255,255,255,255,
+255,255,145,0,0,0,0,0,0,0,0,0,0,0,0,0,42,255,255,255,255,255,255,255,255,255,251,48,0,0,0,0,
+0,0,0,0,0,0,0,0,0,0,2,158,255,255,255,255,255,255,254,163,0,0,0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,0,3,122,206,255,254,219,132,16,0,0,0,0,0,0,0,0,0,
+};
+static const Face number={numberGlyph,numberAlpha};
+} // namespace watchfont
+
+//WatchUI.h
+#pragma once
+#include "WatchFont.h"
+#include "VbtEngine.h"
+#include <cstdio>
+#include <cstring>
+
+namespace watch {
+using watchfont::Face;
+using watchfont::label;
+using watchfont::button;
+using watchfont::number;
+using watchfont::value;
+constexpr int W=410, H=502, Tile=24;
+using Color=uint16_t;
+constexpr Color rgb(unsigned r,unsigned g,unsigned b) { return ((r>>3)<<11)|((g>>2)<<5)|(b>>3); }
+constexpr Color bg=0x0000,ink=rgb(241,246,244),soft=rgb(167,185,183),lime=rgb(192,249,102);
+constexpr Color sky=rgb(126,219,209),amber=rgb(255,199,121),card=rgb(25,33,33),line=rgb(49,62,61);
+struct View {
+  bool network=false,connected=false,failed=false,confirm=false,touch=true;
+  const char* ssid="";
+  unsigned clients=0;
+  const char* ip="";
+  bool details=false;
+  unsigned leases=0, connections=0, pages=0, error=0;
+};
+enum class Hit { None, Wifi, Primary, Secondary, Details };
+inline Hit hit(int x,int y,bool network) {
+  if (!network && x>=246 && x<398 && y>=8 && y<=78) return Hit::Wifi;
+  if (!network && x>=135 && x<246 && y>=8 && y<=78) return Hit::Details;
+  if (y<396 || y>480) return Hit::None;
+  if (x>=19 && x<=199) return Hit::Primary;
+  if (x>=211 && x<=391) return Hit::Secondary;
+  return Hit::None;
+}
+
+// Piirto 24 rivin kaistaleissa, ei koko ruudun puskuria tai PSRAM-riippuvuutta.
+class Screen {
+  alignas(4) Color pixels[W*Tile];
+  int top=0, bottom=0;
+  static Color blend(Color d,Color s,int a) {
+    if (a==15) return s;
+    const unsigned r=(((s>>11)*a+(d>>11)*(15-a)+7)/15);
+    const unsigned g=((((s>>5)&63)*a+((d>>5)&63)*(15-a)+7)/15);
+    const unsigned b=(((s&31)*a+(d&31)*(15-a)+7)/15);
+    return (r<<11)|(g<<5)|b;
+  }
+  void rect(int x,int y,int w,int h,Color c,int radius=0) {
+    if (y>=bottom || y+h<=top || w<=0 || h<=0) return;
+    if (radius>w/2) radius=w/2;
+    if (radius>h/2) radius=h/2;
+    for (int j=y<top?top:y;j<bottom&&j<y+h;++j) {
+      int edge=(j-y<h-1-(j-y))?j-y:h-1-(j-y);
+      int inset=0;
+      if (edge<radius) {
+        float dy=radius-edge-0.5f;
+        inset=int(radius-sqrtf(radius*radius-dy*dy)+.5f);
+      }
+      for (int i=(x+inset<0?0:x+inset);i<x+w-inset && i<W;++i) pixels[(j-top)*W+i]=c;
+    }
+  }
+  static unsigned glyphIndex(const char*& p) {
+    unsigned c=static_cast<unsigned char>(*p++);
+    if (c==0xc3 && *p) {
+      const auto c2=static_cast<unsigned char>(*p++);
+      if (c2==0xa4) return 95;
+      if (c2==0xb6) return 96;
+      if (c2==0x84) return 97;
+      if (c2==0x96) return 98;
+    }
+    return c>=32 && c<127 ? c-32 : '?' - 32;
+  }
+  static int width(const Face& face,const char* text) {
+    int w=0;
+    while (*text) w+=face.glyph[glyphIndex(text)].advance;
+    return w;
+  }
+  void text(int x,int baseline,const Face& face,const char* p,Color color,bool center=false) {
+    if (baseline<top-12 || baseline>bottom+83) return;
+    if (center) x-=width(face,p)/2;
+    while (*p) {
+      const auto &g=face.glyph[glyphIndex(p)];
+      const int y=baseline+g.y;
+      if (y<bottom && y+g.height>top)
+        for (int row=y<top?top-y:0;row<g.height && y+row<bottom;++row)
+          for (int col=0;col<g.width;++col) {
+            const int pos=x+col+g.x;
+            if (pos<0 || pos>=W) continue;
+            const int index=row*g.width+col;
+            const unsigned data=face.alpha[g.offset+index/2];
+            const unsigned alpha=(index&1)?data&15:data>>4;
+            if (!alpha) continue;
+            Color &dst=pixels[(y+row-top)*W+pos];
+            dst=blend(dst,color,alpha);
+          }
+      x+=g.advance;
+    }
+  }
+  void control(int x,const char* title,Color background,Color fg) {
+    rect(x,398,180,76,background,24);
+    text(x+90,444,button,title,fg,true);
+  }
+  static void speed(char* buf,size_t len,float v,bool exists) {
+    if (!exists) { snprintf(buf,len,"-");return; }
+    snprintf(buf,len,"%.2f",v);
+    if (char* dot=strchr(buf,'.')) *dot=',';
+  }
+  void webCode() {
+    // QR 2-Q, http://192.168.4.1/ . Vasen sarake on vähiten merkitsevä bitti.
+    static const uint32_t rows[]={
+      0x1FD917Fu,0x104BB41u,0x1748B5Du,0x174195Du,0x175ED5Du,
+      0x104D841u,0x1FD557Fu,0x001FD00u,0x1F456D6u,0x10C0E9Bu,
+      0x1DD3C4Fu,0x09F1005u,0x1AD95E9u,0x12E1392u,0x1DB4AD5u,
+      0x0AEAB9Au,0x03FF2D9u,0x1F11500u,0x195997Fu,0x131AA41u,
+      0x11F735Du,0x053BA5Du,0x1338B5Du,0x0B33141u,0x18F387Fu
+    };
+    rect(106,91,198,198,0xffff);
+    for (int y=0;y<25;++y) {
+      const int y0=115+6*y;
+      if (y0>=bottom || y0+6<=top) continue;
+      for (int x=0;x<25;++x)
+        if (rows[y]&(1u<<x)) rect(130+6*x,y0,6,6,bg);
+    }
+  }
+  void wifi(const View &ui) {
+    if (ui.connected) {
+      text(205,46,button,ui.ssid,ink,true);
+      char devices[54]; snprintf(devices,sizeof(devices),"Avoin verkko   /   Laitteita %u",ui.clients);
+      text(205,74,label,devices,ui.clients?lime:soft,true);
+      webCode();
+      char url[36]; snprintf(url,sizeof(url),"http://%s/",ui.ip);
+      text(205,320,button,url,sky,true);
+      rect(25,338,360,45,card,16);
+      char stats[64];
+      if (ui.error) snprintf(stats,sizeof(stats),"%s",ui.error==431?"HTTP 431  /  Pitkät otsakkeet":"Sivun lähetys epäonnistui");
+      else snprintf(stats,sizeof(stats),"IP %u     TCP %u     HTTP %u",ui.leases,ui.connections,ui.pages);
+      text(205,367,label,stats,ui.error?amber:ui.pages?lime:ink,true);
+    } else {
+      text(205,61,value,"WI-FI",ink,true);
+      rect(24,88,362,243,card,24);
+      text(205,187,button,ui.failed?"Yhteysvirhe":"Wi-Fi on pois päältä",ui.failed?amber:ink,true);
+      text(205,224,label,"Voit mitata ilman puhelinta.",soft,true);
+      text(205,365,label,"Pidä BOOT 2 s avataksesi Wi-Fi",soft,true);
+    }
+    control(19,"Takaisin",card,ink);
+    control(211,ui.connected?"Sammuta":"Käynnistä",ui.connected?amber:lime,bg);
+  }
+  void details(const vbt::Snapshot &s,const vbt::Stats &a) {
+    char buf[40],val[18];
+    snprintf(buf,sizeof(buf),"TOISTO %u",s.count);
+    text(205,54,value,buf,lime,true);
+    rect(23,82,364,214,card,22);
+    const auto &last=s.reps[s.count-1];
+    const char* titles[]={"Keskinopeus","Huippunopeus","Nostomatka","Nostoaika"};
+    for (int i=0;i<4;i++) {
+      const int y=123+49*i;
+      text(41,y,label,titles[i],soft);
+      if (i<2) {
+        speed(val,sizeof(val),i==0?last.mean:last.peak,true);
+        snprintf(buf,sizeof(buf),"%s m/s",val);
+      } else if (i==2) snprintf(buf,sizeof(buf),"%.0f cm",last.travel*100);
+      else {
+        speed(val,sizeof(val),last.duration,true);
+        snprintf(buf,sizeof(buf),"%s s",val);
+      }
+      text(369-width(button,buf),y,button,buf,ink);
+    }
+    unsigned slowest=0;
+    for (unsigned i=1;i<s.count;++i)
+      if (s.reps[i].mean<s.reps[slowest].mean) slowest=i;
+    snprintf(buf,sizeof(buf),"Nopein #%u",a.fastest+1);
+    text(113,333,label,buf,soft,true);
+    snprintf(buf,sizeof(buf),"Hitain #%u",slowest+1);
+    text(297,333,label,buf,soft,true);
+    speed(buf,sizeof(buf),a.best,true);text(113,367,value,buf,sky,true);
+    speed(buf,sizeof(buf),s.reps[slowest].mean,true);text(297,367,value,buf,ink,true);
+    rect(29,398,352,76,card,24);
+    text(205,444,button,"Takaisin",ink,true);
+  }
+  void mainView(const vbt::Snapshot &s,const vbt::Stats &a,const View &ui) {
+    using vbt::State;
+    for (int i=0;i<3;++i) rect(32+11*i,45-7*i,7,12+7*i,lime,3);
+    text(74,55,value,"VBT",ink);
+    if (s.count) {
+      rect(142,16,104,53,card,25);
+      text(194,50,button,"Tiedot",ink,true);
+    }
+    rect(256,16,128,53,card,25);
+    rect(276,37,11,11,ui.connected?lime:ui.failed?amber:soft,5);
+    text(300,50,button,"Wi-Fi",ink);
+    const char* message="";
+    Color accent=soft;
+    switch(s.state) {
+      case State::Missing: message="Odotetaan anturia"; accent=amber; break;
+      case State::Idle: message="Valmis aloittamaan"; break;
+      case State::Calibrating: message="Kalibroidaan, pidä paikallaan"; accent=amber; break;
+      case State::Running: message="Mittaus käynnissä"; accent=lime; break;
+      case State::Paused: message="Mittaus tauolla"; accent=amber; break;
+      case State::Full: message="Sarja täynnä, tallenna CSV"; accent=amber; break;
+    }
+    if (!ui.touch && !s.active()) { message="Kosketus ei vastaa. Paina BOOT.";accent=amber; }
+    if (ui.confirm) { message=s.count?"Poistetaanko sarjan tulokset?":"Nollataanko kalibrointi?";accent=amber; }
+    text(205,99,label,message,accent,true);
+    rect(20,115,370,133,card,23);
+    rect(169,137,2,89,line);
+    text(94,147,label,"TOISTOT",soft,true);
+    text(279,147,label,"VIIMEISIN  m/s",soft,true);
+    char str[24]; snprintf(str,sizeof(str),"%u",s.count);
+    text(94,222,number,str,ink,true);
+    speed(str,sizeof(str),a.last,s.count);
+    text(279,222,number,str,lime,true);
+    if (s.count) {
+      const unsigned shown=s.count>14?14:s.count;
+      const int step=360/14;
+      const float scale=fmaxf(a.best,0.50f);
+      for (unsigned k=0;k<shown;++k) {
+        const unsigned i=s.count-shown+k;
+        const int h=2+int(50*s.reps[i].mean/scale);
+        rect(32+step*k,317-h,18,h,i==a.fastest?lime:sky,4);
+      }
+      rect(28,320,354,2,line);
+    } else {
+      rect(29,291,80,2,line);rect(301,291,80,2,line);
+      text(205,297,label,"Nostonopeus",soft,true);
+    }
+    text(81,348,label,"Keskiarvo",soft,true);
+    text(205,348,label,"Nopein",soft,true);
+    text(329,348,label,"Hävikki",soft,true);
+    speed(str,sizeof(str),a.average,s.count); text(81,379,value,str,ink,true);
+    speed(str,sizeof(str),a.best,s.count); text(205,379,value,str,sky,true);
+    if (s.count) snprintf(str,sizeof(str),"%.0f%%",a.loss);
+    text(329,379,value,str,ink,true);
+    if (ui.confirm) {
+      control(19,"Peru",card,ink);control(211,"Tyhjennä",amber,bg);
+    } else {
+      const char* action=s.state==State::Calibrating?"Peru":s.state==State::Running?"Tauko":
+                         s.state==State::Paused?"Jatka":"Aloita";
+      const bool available=s.active()||s.canStart();
+      control(19,action,available?lime:card,available?bg:soft);
+      control(211,"Uusi sarja",card,s.calibrated?ink:soft);
+    }
+  }
+public:
+  template<class Output>
+  void render(const vbt::Snapshot &s,const View &ui,Output &out) {
+    const vbt::Stats stats(s);
+    for (top=0;top<H;top+=Tile) {
+      bottom=top+Tile>H?H:top+Tile;
+      memset(pixels,0,sizeof(pixels));
+      if (ui.network) wifi(ui);
+      else if (ui.details && s.count) details(s,stats);
+      else mainView(s,stats,ui);
+      out.draw16bitRGBBitmap(0,top,pixels,W,bottom-top);
+    }
+  }
+};
+} // namespace watch

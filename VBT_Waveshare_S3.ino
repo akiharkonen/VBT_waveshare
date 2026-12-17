@@ -1,3 +1,4 @@
+// VBT_Waveshare_S3.inu
 // VBT / Waveshare ESP32-S3-Touch-AMOLED-2.06
 // Avaa tämä tiedosto omassa VBT_Waveshare_S3-kansiossaan Arduino IDE:ssä.
 // Lue ensin LUE_MINUT.txt. Kortiksi ESP32S3 Dev Module, USB CDC On Boot = Enabled.

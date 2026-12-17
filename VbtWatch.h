@@ -4,7 +4,6 @@
 #include "HttpPanel.h"
 #include "WatchUI.h"
 
-
 namespace device {
 static_assert(watch::W==board::Width && watch::H==board::Height,"LCD dimensions");
 static Arduino_ESP32QSPI bus(board::PanelCS,board::PanelClock,board::Data0,board::Data1,board::Data2,board::Data3);
@@ -26,6 +25,16 @@ static uint32_t lastClients=0;
 static uint32_t lastInput=0,confirmSince=0,lastPaint=0;
 static unsigned confirmRevision=0;
 static bool confirming=false;
+
+inline vbt::Mount nextMount(vbt::Mount m) {
+  return (m == vbt::Mount::Wrist) ? vbt::Mount::BarbellEnd : vbt::Mount::Wrist;
+}
+
+inline vbt::Exercise nextExercise(vbt::Exercise e) {
+  const unsigned idx = (static_cast<unsigned>(e) + 1u) % 7u;
+  return static_cast<vbt::Exercise>(idx);
+}
+
 inline void wake() {
   lastInput=millis();
   if (dimmed && lcd) lcd->setBrightness(150);
@@ -62,8 +71,14 @@ inline void tap(int x,int y) {
     if (k==Hit::Secondary && millis()-confirmSince<5000u)
       session::command(vbt::Action::Clear,confirmRevision);
     confirming=false;
+  } else if (k==Hit::Mount) {
+    session::configure(nextMount(snapshot.mount),snapshot.exercise,snapshot.revision);
+  } else if (k==Hit::Exercise) {
+    session::configure(snapshot.mount,nextExercise(snapshot.exercise),snapshot.revision);
   } else if (k==Hit::Primary) {
     session::command(snapshot.active()?vbt::Action::Pause:vbt::Action::Start,snapshot.revision);
+  } else if (k==Hit::Calibrate) {
+    session::command(vbt::Action::Calibrate,snapshot.revision);
   } else if (k==Hit::Secondary && snapshot.calibrated) {
     confirmRevision=snapshot.revision;
     confirmSince=millis();
@@ -101,7 +116,7 @@ inline void serialInput() {
         dirtypixels=true;
       }
       if (!strcmp(cmd,"diag")) {
-        char buf[640]; session::describe(buf,sizeof(buf)); Serial.println(buf);
+        char buf[768]; session::describe(buf,sizeof(buf)); Serial.println(buf);
         if (panel::server) { panel::describeNetwork(buf,sizeof(buf)); Serial.println(buf); }
         else Serial.println("VBT HTTP ei kaynnissa");
       }

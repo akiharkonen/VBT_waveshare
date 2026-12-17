@@ -26,21 +26,31 @@ struct Guard {
 inline void read(vbt::Snapshot &out) { Guard g; out=engine.snapshot(); }
 inline unsigned revision() { Guard g; return engine.snapshot().revision; }
 inline bool command(vbt::Action action,unsigned rev) { Guard g; return engine.command(action,rev); }
+inline bool configure(vbt::Mount mount,vbt::Exercise exercise,unsigned rev) {
+  Guard g;
+  if (engine.snapshot().revision!=rev) return false;
+  engine.setMount(mount);
+  engine.setExercise(exercise);
+  return true;
+}
 inline void describe(char* buf,size_t size) {
   board::TouchReport data;
   vbt::Detection d;
+  vbt::Snapshot snap;
   bool bus;
-  unsigned count;
-  { Guard g;data=latest;bus=busReady;d=engine.diagnostics();count=engine.snapshot().count; }
+  { Guard g;data=latest;bus=busReady;d=engine.diagnostics();snap=engine.snapshot(); }
   snprintf(buf,size,
+    "Kiinnitys %s (%s)\nLiike %s (%s)\n"
     "I2C SDA15 SCL14 %u kHz  %s\nQMI8658 %u Hz\nFT3168 0x38  %s\n"
     "GPIO38 IRQ %u\nFT reads %u\nFT errors %u\nFT taps %u\nFT resets %u\n"
     "\nSarja\nToistot %u\nNäytekatkot %u\nVirhenäytteet %u\nYlärajan ylitykset %u\n"
     "Alle 10 cm %u\nAlle 0,15 s %u\nHuippu alle 0,10 m/s %u\n",
+    vbt::mountLabel(snap.mount),vbt::mountId(snap.mount),
+    vbt::exerciseLabel(snap.exercise),vbt::exerciseId(snap.exercise),
     data.khz,bus?"OK":"ei valmis",imuHz.load(),
     data.ready?"OK":data.fault?"ei vastausta":"alustetaan",
     data.edges,data.reads,data.errors,data.taps,data.resets,
-    count,d.gaps,d.invalid,d.limits,d.shortTravel,d.shortTime,d.slow);
+    snap.count,d.gaps,d.invalid,d.limits,d.shortTravel,d.shortTime,d.slow);
   if (d.lastRejected.duration>0 && size) {
     const size_t n=strlen(buf);
     snprintf(buf+n,size-n,"Viimeisin alitus %.1f cm, %.3f s, huippu %.3f m/s\n",

@@ -23,13 +23,18 @@ struct View {
   bool details=false;
   unsigned leases=0, connections=0, pages=0, error=0;
 };
-enum class Hit { None, Wifi, Primary, Secondary, Details };
+enum class Hit { None, Wifi, Primary, Secondary, Calibrate, Details, Mount, Exercise };
 inline Hit hit(int x,int y,bool network) {
   if (!network && x>=246 && x<398 && y>=8 && y<=78) return Hit::Wifi;
   if (!network && x>=135 && x<246 && y>=8 && y<=78) return Hit::Details;
+  if (!network && y>=72 && y<=112) {
+    if (x>=20 && x<202) return Hit::Mount;
+    if (x>=208 && x<=390) return Hit::Exercise;
+  }
   if (y<396 || y>480) return Hit::None;
-  if (x>=19 && x<=199) return Hit::Primary;
-  if (x>=211 && x<=391) return Hit::Secondary;
+  if (x>=19 && x<=141) return Hit::Primary;
+  if (x>=145 && x<=265) return Hit::Calibrate;
+  if (x>=269 && x<=391) return Hit::Secondary;
   return Hit::None;
 }
 
@@ -95,9 +100,9 @@ class Screen {
       x+=g.advance;
     }
   }
-  void control(int x,const char* title,Color background,Color fg) {
-    rect(x,398,180,76,background,24);
-    text(x+90,444,button,title,fg,true);
+  void control(int x,int w,const char* title,Color background,Color fg) {
+    rect(x,398,w,76,background,22);
+    text(x+w/2,444,button,title,fg,true);
   }
   static void speed(char* buf,size_t len,float v,bool exists) {
     if (!exists) { snprintf(buf,len,"-");return; }
@@ -141,8 +146,8 @@ class Screen {
       text(205,224,label,"Voit mitata ilman puhelinta.",soft,true);
       text(205,365,label,"Pidä BOOT 2 s avataksesi Wi-Fi",soft,true);
     }
-    control(19,"Takaisin",card,ink);
-    control(211,ui.connected?"Sammuta":"Käynnistä",ui.connected?amber:lime,bg);
+    control(19,180,"Takaisin",card,ink);
+    control(211,180,ui.connected?"Sammuta":"Käynnistä",ui.connected?amber:lime,bg);
   }
   void details(const vbt::Snapshot &s,const vbt::Stats &a) {
     char buf[40],val[18];
@@ -187,6 +192,12 @@ class Screen {
     rect(256,16,128,53,card,25);
     rect(276,37,11,11,ui.connected?lime:ui.failed?amber:soft,5);
     text(300,50,button,"Wi-Fi",ink);
+
+    rect(20,74,182,34,card,14);
+    rect(208,74,182,34,card,14);
+    text(111,97,label,vbt::mountShortLabel(s.mount),sky,true);
+    text(299,97,label,vbt::exerciseShortLabel(s.exercise),ink,true);
+
     const char* message="";
     Color accent=soft;
     switch(s.state) {
@@ -199,22 +210,22 @@ class Screen {
     }
     if (!ui.touch && !s.active()) { message="Kosketus ei vastaa. Paina BOOT.";accent=amber; }
     if (ui.confirm) { message=s.count?"Poistetaanko sarjan tulokset?":"Nollataanko kalibrointi?";accent=amber; }
-    text(205,99,label,message,accent,true);
-    rect(20,115,370,133,card,23);
-    rect(169,137,2,89,line);
-    text(94,147,label,"TOISTOT",soft,true);
-    text(279,147,label,"VIIMEISIN  m/s",soft,true);
+    text(205,127,label,message,accent,true);
+    rect(20,136,370,118,card,23);
+    rect(169,154,2,82,line);
+    text(94,163,label,"TOISTOT",soft,true);
+    text(279,163,label,"VIIMEISIN  m/s",soft,true);
     char str[24]; snprintf(str,sizeof(str),"%u",s.count);
-    text(94,222,number,str,ink,true);
+    text(94,232,number,str,ink,true);
     speed(str,sizeof(str),a.last,s.count);
-    text(279,222,number,str,lime,true);
+    text(279,232,number,str,lime,true);
     if (s.count) {
       const unsigned shown=s.count>14?14:s.count;
       const int step=360/14;
       const float scale=fmaxf(a.best,0.50f);
       for (unsigned k=0;k<shown;++k) {
         const unsigned i=s.count-shown+k;
-        const int h=2+int(50*s.reps[i].mean/scale);
+        const int h=2+int(46*s.reps[i].mean/scale);
         rect(32+step*k,317-h,18,h,i==a.fastest?lime:sky,4);
       }
       rect(28,320,354,2,line);
@@ -230,13 +241,16 @@ class Screen {
     if (s.count) snprintf(str,sizeof(str),"%.0f%%",a.loss);
     text(329,379,value,str,ink,true);
     if (ui.confirm) {
-      control(19,"Peru",card,ink);control(211,"Tyhjennä",amber,bg);
+      control(19,180,"Peru",card,ink);
+      control(211,180,"Tyhjennä",amber,bg);
     } else {
       const char* action=s.state==State::Calibrating?"Peru":s.state==State::Running?"Tauko":
                          s.state==State::Paused?"Jatka":"Aloita";
       const bool available=s.active()||s.canStart();
-      control(19,action,available?lime:card,available?bg:soft);
-      control(211,"Uusi sarja",card,s.calibrated?ink:soft);
+      const bool canCal=s.state!=State::Missing && s.state!=State::Calibrating;
+      control(19,122,action,available?lime:card,available?bg:soft);
+      control(145,120,"Kalibroi",canCal?card:card,canCal?sky:soft);
+      control(269,122,"Uusi",card,s.calibrated?ink:soft);
     }
   }
 public:
